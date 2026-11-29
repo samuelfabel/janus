@@ -71,6 +71,20 @@ impl TcpReplicationSink {
         addr: impl ToSocketAddrs,
         backlog: Arc<Mutex<ReplicationBacklog>>,
     ) -> io::Result<ConnectedSink> {
+        let acked = Arc::new(AtomicU64::new(0));
+        Self::connect_with_backlog_and_ack(addr, backlog, acked)
+    }
+
+    /// Connect using a shared backlog and a stable Ack counter (reconnect / WAIT).
+    ///
+    /// `acked_offset` is reset to the peer's Hello offset, then advanced by Ack
+    /// frames on this connection so [`crate::PeerProgressRegistry`] keeps one
+    /// handle across primary redials.
+    pub fn connect_with_backlog_and_ack(
+        addr: impl ToSocketAddrs,
+        backlog: Arc<Mutex<ReplicationBacklog>>,
+        acked_offset: Arc<AtomicU64>,
+    ) -> io::Result<ConnectedSink> {
         let stream = TcpStream::connect(addr)?;
         stream.set_nodelay(true)?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -119,8 +133,8 @@ impl TcpReplicationSink {
             }
         }
 
+        acked_offset.store(peer_offset, Ordering::SeqCst);
         let reader = stream.try_clone()?;
-        let acked_offset = Arc::new(AtomicU64::new(peer_offset));
         let acked_for_reader = Arc::clone(&acked_offset);
         thread::Builder::new()
             .name("janus-replica-ack".into())

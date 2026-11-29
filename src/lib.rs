@@ -11,8 +11,8 @@ use janus_http3::quic::Endpoint;
 use janus_kernel::{replication::ReplicationSink, Kernel};
 use janus_protocol::HttpKvProtocol;
 use janus_replication::{
-    PeerProgressRegistry, ReplicaProgress, ReplicationBacklog, SyncDecision,
-    TcpReplicationSink,
+    PeerProgressRegistry, ReconnectPolicy, ReconnectingTcpReplicationSink, ReplicaProgress,
+    ReplicationBacklog, SyncDecision,
 };
 use janus_storage::{
     store::{boot_load, FileSnapshotStore},
@@ -82,20 +82,37 @@ pub async fn listen_primary(
 /// snapshot handoff (`bootstrap_replica`); **PARTIAL** streams only backlog
 /// records beyond the replica's offset (no snapshot). Local SAVE / `--dbfile`
 /// is not required for either path.
+///
+/// The primary **redials** `replica_peer` after channel loss (limited backoff).
+/// The replica only accepts — it does not dial the primary.
 pub async fn serve_primary(
     listener: TcpListener,
     replica_peer: &str,
     dbfile: Option<PathBuf>,
     wal: Option<PathBuf>,
 ) -> io::Result<()> {
-    let peer = replica_peer.to_string();
-    let connected = tokio::task::spawn_blocking(move || TcpReplicationSink::connect(peer))
+    serve_primary_with_reconnect(listener, replica_peer, dbfile, wal, ReconnectPolicy::default())
         .await
-        .map_err(|err| io::Error::new(io::ErrorKind::Other, err))??;
-    let decision = connected.decision;
-    let registry = Arc::new(PeerProgressRegistry::new(connected.sink.backlog()));
-    registry.register_peer(connected.sink.acked_offset_handle());
-    let mut primary = build_primary_kernel(dbfile, wal, Box::new(connected.sink))?
+}
+
+/// Like [`serve_primary`], with an explicit [`ReconnectPolicy`] (harness / tests).
+pub async fn serve_primary_with_reconnect(
+    listener: TcpListener,
+    replica_peer: &str,
+    dbfile: Option<PathBuf>,
+    wal: Option<PathBuf>,
+    policy: ReconnectPolicy,
+) -> io::Result<()> {
+    let peer = replica_peer.to_string();
+    let (sink, decision) = tokio::task::spawn_blocking(move || {
+        let backlog = Arc::new(Mutex::new(ReplicationBacklog::default()));
+        ReconnectingTcpReplicationSink::connect(peer, backlog, policy)
+    })
+    .await
+    .map_err(|err| io::Error::new(io::ErrorKind::Other, err))??;
+    let registry = Arc::new(PeerProgressRegistry::new(sink.backlog()));
+    registry.register_peer(sink.acked_offset_handle());
+    let mut primary = build_primary_kernel(dbfile, wal, Box::new(sink))?
         .with_replication_progress(registry);
     if decision == SyncDecision::Full {
         primary.bootstrap_replica().map_err(|_| {

@@ -14,6 +14,16 @@ pub trait ReplicationSink: Send {
     fn send_snapshot(&mut self, _bytes: &[u8]) -> Result<(), ()> {
         Ok(())
     }
+
+    /// After a failed [`replicate`](Self::replicate), the sink reconnected in
+    /// FULL mode and needs the Kernel to call [`send_snapshot`](Self::send_snapshot).
+    ///
+    /// Default `false` keeps harness sinks unchanged. Composition takes the
+    /// sink out of the Kernel briefly so export + snapshot can run without a
+    /// re-entrant borrow.
+    fn needs_snapshot_bootstrap(&self) -> bool {
+        false
+    }
 }
 
 /// Test sink that appends every successful `replicate` call in order.

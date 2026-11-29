@@ -871,10 +871,16 @@ impl Kernel {
     }
 
     fn replicate(&mut self, record: &ReplicationRecord) -> Result<(), ()> {
-        let Some(sink) = self.replication.as_mut() else {
+        let Some(mut sink) = self.replication.take() else {
             return Ok(());
         };
-        sink.replicate(record)
+        let mut result = sink.replicate(record);
+        if result.is_err() && sink.needs_snapshot_bootstrap() {
+            let bytes = self.export_replication_snapshot();
+            result = sink.send_snapshot(&bytes);
+        }
+        self.replication = Some(sink);
+        result
     }
 
     fn auth(&self, password: &[u8]) -> Response {

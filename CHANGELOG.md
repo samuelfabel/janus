@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Replica channel reconnect: primary redials `--replica-peer` with limited backoff after EOF/write error; PARTIAL sync is the default when the backlog still covers the peer offset, FULL only on miss / epoch bump / empty replica; docs table in `docs/ops-ha.md`; e2e in `tests/replica_reconnect_e2e.rs`
 - Client `WAIT` semi-sync: domain `Wait` + RESP decode, Kernel `ReplicationProgress` injection, per-connection last-write offset at the RESP edge (mutex released while polling), Integer reply capped at `numreplicas`; rejected inside MULTI; docs in `docs/ops-ha.md`; e2e in `tests/wait_semi_sync_e2e.rs` (not CP / not full Redis WAIT)
 - Replica partial sync: limited primary backlog (default 1024 records) with monotonic `(replication_epoch, offset)`, Hello/Sync/Ack wire frames, PARTIAL delta vs FULL snapshot handshake, epoch bump on promote; docs in `docs/ops-ha.md`; e2e in `tests/replica_partial_sync_e2e.rs` (not Redis `PSYNC`)
 - Operable slot resharding: Kernel MIGRATING / IMPORTING states, filtered slot export/import, RESP `-ASK` / `ASKING`, post-migration `-MOVED` via updatable `SlotEndpointMap` + `AskEndpointMap`; docs in `docs/cluster-client.md`; e2e in `tests/cluster_ask_e2e.rs` (no gossip / proxy / auto-rebalance)

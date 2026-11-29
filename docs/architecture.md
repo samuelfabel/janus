@@ -229,18 +229,21 @@ No subsystem should require modifications in unrelated modules.
 
 # Replica wire
 
-When `--role primary` is set, the composition root attaches a `TcpReplicationSink` that
-connects to `--replica-peer`, completes a Hello / Sync handshake, and either
-**PARTIAL**-streams backlog records or runs a **FULL** sync handoff
-(`Kernel::bootstrap_replica`: domain snapshot bytes from `export_snapshot`, framed as a
-Snapshot message) before streaming further `ReplicationRecord` values. When `--role
-replica` is set, a second Tokio listener on `--replica-bind` accepts that channel,
-announces `(replication_epoch, offset)`, imports a snapshot when Sync says FULL, and
-applies catch-up records through `apply_replication_record` while Acking progress. The
+When `--role primary` is set, the composition root attaches a
+`ReconnectingTcpReplicationSink` that dials `--replica-peer`, completes a Hello /
+Sync handshake, and either **PARTIAL**-streams backlog records or runs a **FULL**
+sync handoff (`Kernel::bootstrap_replica`: domain snapshot bytes from
+`export_snapshot`, framed as a Snapshot message) before streaming further
+`ReplicationRecord` values. After channel loss the **primary redials** with limited
+backoff (the replica only accepts). When `--role replica` is set, a second Tokio
+listener on `--replica-bind` accepts that channel, announces
+`(replication_epoch, offset)`, imports a snapshot when Sync says FULL, and applies
+catch-up records through `apply_replication_record` while Acking progress. The
 Kernel stays network-blind: it calls `ReplicationSink::send_snapshot` / `replicate`
 without knowing TCP. Framing decode errors, invalid snapshots (refused before import),
 or apply errors close the replica session; a failed send on the primary surfaces as
-`ERR replication failed` without rolling back the local write.
+`ERR replication failed` without rolling back the local write (unless a reconnecting
+sink recovers mid-call).
 
 **Bootstrap vs local SAVE:** full sync reuses the `JANUSNAP` codec as a wire payload.
 It does not require a shared filesystem or reading the operator’s `--dbfile` SAVE path.

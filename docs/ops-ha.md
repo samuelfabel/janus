@@ -56,11 +56,30 @@ On (re)connect the replica sends a Hello frame with its last applied
 | Decision | When | What happens |
 |----------|------|----------------|
 | **PARTIAL** | Same epoch and every needed offset still in the backlog | Primary streams only records with `offset > last_applied` (no snapshot) |
-| **FULL** | Epoch mismatch, missing/invalid offset, or backlog miss (evicted) | Domain snapshot bootstrap, then catch-up records |
+| **FULL** | Epoch mismatch, missing/invalid offset, backlog miss (evicted), or empty replica | Domain snapshot bootstrap, then catch-up records |
 
 The replica Acks applied offsets on the wire so the primary can track peer
-progress (used later by client `WAIT`). This framing is **not** Redis
-`PSYNC` / `REPLCONF`.
+progress (used by client `WAIT`). This framing is **not** Redis `PSYNC` /
+`REPLCONF`.
+
+### Who redials
+
+The **primary** dials `--replica-peer` and **redials** after channel EOF / write
+error (limited exponential backoff). The replica only **accepts** on
+`--replica-bind`; it does not dial the primary. In-process
+`(replication_epoch, last_applied)` on the replica is enough for partial
+reconnect; this milestone does **not** persist offset to disk — a replica
+process restart without local state Hello's as empty and takes FULL sync.
+
+### When partial vs full (ops)
+
+| Situation | Sync |
+|-----------|------|
+| Channel drop; replica process still up; offset still in primary backlog; same epoch | **PARTIAL** (default ops path) |
+| Backlog too small / offset evicted while disconnected | **FULL** |
+| Replica process restarted with no retained offset | **FULL** |
+| Failover promoted another node (`replication_epoch` bump) | **FULL** for peers still on the old epoch |
+| Single-node (no `--replica-*`) | No replica wire; `WAIT` → 0 |
 
 On promotion the new primary **increments `replication_epoch`**, resets
 offset to 0, and starts a fresh backlog. Peers that still announce the old

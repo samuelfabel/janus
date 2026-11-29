@@ -212,7 +212,9 @@ That snapshot payload reuses the same codec as local `SAVE`, but full sync is
 not the operator’s on-disk SAVE file and does not require a shared filesystem.
 When the primary still holds the peer’s offset in its limited backlog and the
 replication epoch matches, reconnect uses **partial sync** (delta records only).
-Client writes on a replica are rejected until promotion.
+The primary redials the replica peer after channel loss; promotion bumps the
+epoch and forces full sync for peers on the old epoch. Client writes on a
+replica are rejected until promotion.
 
 ---
 

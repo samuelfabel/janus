@@ -43,18 +43,41 @@ endpoint. Data nodes do not elect a leader among themselves.
 Library entry points: `janus::serve_replica_ha`, `janus::promote_ha_replica`,
 `janus_replication::{detect_and_promote, FailoverConfig, ConfigAuthority}`.
 
+## Partial sync (backlog + offset)
+
+Stream identity is `(replication_epoch, offset)`. The primary keeps a limited
+in-memory backlog of `ReplicationRecord` values (default **1024** records;
+oldest entries are dropped when full). Offsets are monotonic `u64` values
+starting at 1 within the current epoch. The initial primary epoch is **1**.
+
+On (re)connect the replica sends a Hello frame with its last applied
+`(epoch, offset)`. The primary replies Sync:
+
+| Decision | When | What happens |
+|----------|------|----------------|
+| **PARTIAL** | Same epoch and every needed offset still in the backlog | Primary streams only records with `offset > last_applied` (no snapshot) |
+| **FULL** | Epoch mismatch, missing/invalid offset, or backlog miss (evicted) | Domain snapshot bootstrap, then catch-up records |
+
+The replica Acks applied offsets on the wire so the primary can track peer
+progress (used later by client `WAIT`). This framing is **not** Redis
+`PSYNC` / `REPLCONF`.
+
+On promotion the new primary **increments `replication_epoch`**, resets
+offset to 0, and starts a fresh backlog. Peers that still announce the old
+epoch must full-sync — never partial-sync blindly against the new primary.
+
 ## Rejoining a former primary
 
 A returning (old) primary must **not** resume writes automatically. Keep it
-out of service or start it as a **replica** (`accepts_writes = false`) and
-full-sync from the new primary via the existing bootstrap path (domain
-snapshot + catch-up records). Partial sync / backlog offsets are out of scope.
+out of service or start it as a **replica** (`accepts_writes = false`). Prefer
+partial sync when the new primary’s backlog still covers the peer offset;
+otherwise full-sync via the domain snapshot bootstrap path.
 
 ## Loss window
 
 Replication is asynchronous. Writes acknowledged on the old primary that had
-not yet reached the replica can be lost across failover. There is no `WAIT`
-or semi-sync in this milestone.
+not yet reached the replica can be lost across failover. Client `WAIT`
+semi-sync is a later knob and does not make the system strongly consistent.
 
 ## Out of scope
 

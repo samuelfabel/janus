@@ -190,9 +190,14 @@ async fn empty_replica_bootstraps_from_primary_snapshot_with_ttl() {
         Response::Integer(1)
     );
 
-    let sink = janus_replication::TcpReplicationSink::connect(&replica_wire_addr)
+    let connected = janus_replication::TcpReplicationSink::connect(&replica_wire_addr)
         .expect("connect sink");
-    let mut primary = primary.with_replication(Box::new(sink));
+    assert_eq!(
+        connected.decision,
+        janus_replication::SyncDecision::Full,
+        "fresh replica must full-sync"
+    );
+    let mut primary = primary.with_replication(Box::new(connected.sink));
     primary.bootstrap_replica().expect("full sync");
 
     // Catch-up after snapshot still streams.
@@ -295,9 +300,10 @@ async fn writes_during_bootstrap_critical_section_serialize_after_snapshot() {
         }),
         Response::Empty
     );
-    let sink = janus_replication::TcpReplicationSink::connect(&replica_wire_addr)
+    let connected = janus_replication::TcpReplicationSink::connect(&replica_wire_addr)
         .expect("connect");
-    let mut primary = primary.with_replication(Box::new(sink));
+    assert_eq!(connected.decision, janus_replication::SyncDecision::Full);
+    let mut primary = primary.with_replication(Box::new(connected.sink));
     primary.bootstrap_replica().expect("bootstrap");
     assert_eq!(
         primary.execute(&Command::Set {
@@ -329,17 +335,32 @@ async fn writes_during_bootstrap_critical_section_serialize_after_snapshot() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn peer_drop_yields_replication_failed_on_next_mutate() {
+    use janus_replication::{encode_frame, Frame};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     let replica_wire = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let replica_wire_addr = replica_wire.local_addr().expect("addr").to_string();
-    // Accept one connection then drop the listener/session without applying.
+    // Complete Hello/Sync then drop so the primary sink's next write fails.
     let accept = tokio::spawn(async move {
-        let (stream, _) = replica_wire.accept().await.expect("accept");
+        let (mut stream, _) = replica_wire.accept().await.expect("accept");
+        let hello = encode_frame(&Frame::Hello {
+            epoch: 0,
+            offset: 0,
+        });
+        stream.write_all(&hello).await.expect("hello");
+        stream.flush().await.expect("flush hello");
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).await.expect("sync len");
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).await.expect("sync body");
         drop(stream);
     });
 
     thread::sleep(Duration::from_millis(20));
-    let mut sink = janus_replication::TcpReplicationSink::connect(&replica_wire_addr)
+    let connected = janus_replication::TcpReplicationSink::connect(&replica_wire_addr)
         .expect("connect sink");
+    let mut sink = connected.sink;
     accept.await.expect("accept task");
 
     // First write may still succeed or fail depending on timing; force a write after drop.

@@ -14,7 +14,9 @@ use std::{
 use janus_kernel::Kernel;
 use tokio::sync::watch;
 
-use crate::{authority::ConfigAuthority, health};
+use crate::{
+    authority::ConfigAuthority, backlog::ReplicationBacklog, health, progress::ReplicaProgress,
+};
 
 /// Tunables for binary primary death detection.
 #[derive(Debug, Clone, Copy)]
@@ -57,6 +59,37 @@ pub fn promote_replica(
         guard.clear_replication();
     }
     authority.publish_primary(new_primary_endpoint)?;
+    Ok(())
+}
+
+/// Promote and bump replication stream identity for the new primary.
+///
+/// Increments epoch from the replica's last known stream (or starts at 1),
+/// clears any backlog, and resets applied offset. Peers that still announce
+/// the old epoch must full-sync — never partial-sync blindly against the new
+/// primary.
+pub fn promote_replica_with_stream(
+    kernel: &Mutex<Kernel>,
+    apply_stream: &AtomicBool,
+    stop_apply: &watch::Sender<bool>,
+    authority: &ConfigAuthority,
+    new_primary_endpoint: impl Into<String>,
+    backlog: &Mutex<ReplicationBacklog>,
+    progress: &ReplicaProgress,
+) -> io::Result<()> {
+    let previous_epoch = progress.epoch();
+    promote_replica(
+        kernel,
+        apply_stream,
+        stop_apply,
+        authority,
+        new_primary_endpoint,
+    )?;
+    {
+        let mut guard = backlog.lock().expect("backlog mutex");
+        guard.reset_after_promote(previous_epoch);
+        progress.adopt_cut(guard.epoch(), 0);
+    }
     Ok(())
 }
 

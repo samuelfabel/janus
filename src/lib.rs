@@ -10,7 +10,9 @@ use std::{
 use janus_http3::quic::Endpoint;
 use janus_kernel::{replication::ReplicationSink, Kernel};
 use janus_protocol::HttpKvProtocol;
-use janus_replication::TcpReplicationSink;
+use janus_replication::{
+    ReplicaProgress, ReplicationBacklog, SyncDecision, TcpReplicationSink,
+};
 use janus_storage::{
     store::{boot_load, FileSnapshotStore},
     wal::boot_wal,
@@ -75,9 +77,10 @@ pub async fn listen_primary(
 
 /// Serve RESP as a primary with a TCP replica sink already connecting to `replica_peer`.
 ///
-/// On connect, the primary performs a full-sync handoff (`bootstrap_replica`):
-/// domain snapshot over the replica wire, then incremental records. Local SAVE
-/// / `--dbfile` is not required for that path.
+/// On connect the primary completes Hello / Sync. **FULL** runs a domain
+/// snapshot handoff (`bootstrap_replica`); **PARTIAL** streams only backlog
+/// records beyond the replica's offset (no snapshot). Local SAVE / `--dbfile`
+/// is not required for either path.
 pub async fn serve_primary(
     listener: TcpListener,
     replica_peer: &str,
@@ -85,13 +88,16 @@ pub async fn serve_primary(
     wal: Option<PathBuf>,
 ) -> io::Result<()> {
     let peer = replica_peer.to_string();
-    let sink = tokio::task::spawn_blocking(move || TcpReplicationSink::connect(peer))
+    let connected = tokio::task::spawn_blocking(move || TcpReplicationSink::connect(peer))
         .await
         .map_err(|err| io::Error::new(io::ErrorKind::Other, err))??;
-    let mut primary = build_primary_kernel(dbfile, wal, Box::new(sink))?;
-    primary
-        .bootstrap_replica()
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "ERR replication bootstrap failed"))?;
+    let decision = connected.decision;
+    let mut primary = build_primary_kernel(dbfile, wal, Box::new(connected.sink))?;
+    if decision == SyncDecision::Full {
+        primary.bootstrap_replica().map_err(|_| {
+            io::Error::new(io::ErrorKind::Other, "ERR replication bootstrap failed")
+        })?;
+    }
     let kernel = Arc::new(Mutex::new(primary));
     janus_transport::accept_loop(listener, kernel).await
 }
@@ -130,6 +136,10 @@ pub struct HaReplicaHandles {
     pub apply_stream: Arc<AtomicBool>,
     /// Signal the replica accept loop to exit (after promotion).
     pub stop_apply: watch::Sender<bool>,
+    /// Last applied `(epoch, offset)` announced on Hello.
+    pub progress: Arc<ReplicaProgress>,
+    /// Backlog for the new primary after promotion (empty until promote / attach).
+    pub backlog: Arc<Mutex<ReplicationBacklog>>,
 }
 
 /// Build a replica that can be promoted by the failover supervisor.
@@ -149,11 +159,15 @@ pub fn serve_replica_ha(
     kernel.set_accepts_writes(false);
     let kernel = Arc::new(Mutex::new(kernel));
     let apply_stream = Arc::new(AtomicBool::new(true));
+    let progress = Arc::new(ReplicaProgress::new());
+    let backlog = Arc::new(Mutex::new(ReplicationBacklog::default()));
     let (stop_tx, stop_rx) = watch::channel(false);
     let handles = HaReplicaHandles {
         kernel: Arc::clone(&kernel),
         apply_stream: Arc::clone(&apply_stream),
         stop_apply: stop_tx,
+        progress: Arc::clone(&progress),
+        backlog: Arc::clone(&backlog),
     };
     let fut = async move {
         let resp = janus_transport::accept_loop(resp_listener, Arc::clone(&kernel));
@@ -161,6 +175,7 @@ pub fn serve_replica_ha(
             replica_listener,
             kernel,
             apply_stream,
+            progress,
             stop_rx,
         );
         tokio::pin!(resp);
@@ -178,18 +193,20 @@ pub fn serve_replica_ha(
 }
 
 /// Promote a replica built with [`serve_replica_ha`]: stop stream apply, accept
-/// writes, publish endpoint on `authority`.
+/// writes, bump replication epoch, publish endpoint on `authority`.
 pub fn promote_ha_replica(
     handles: &HaReplicaHandles,
     authority: &janus_replication::ConfigAuthority,
     new_primary_endpoint: impl Into<String>,
 ) -> io::Result<()> {
-    janus_replication::promote_replica(
+    janus_replication::promote_replica_with_stream(
         &handles.kernel,
         &handles.apply_stream,
         &handles.stop_apply,
         authority,
         new_primary_endpoint,
+        &handles.backlog,
+        &handles.progress,
     )
 }
 

@@ -2,7 +2,8 @@
 use std::sync::{Arc, Mutex};
 
 use janus_kernel::{
-    is_write, lock_kernel, slot, ERR_SLOT_MIGRATING, ERR_SLOT_NOT_OWNED, Kernel, Role,
+    is_write, lock_kernel, slot, wait_for_replicas, ERR_SLOT_MIGRATING, ERR_SLOT_NOT_OWNED,
+    ERR_WAIT_IN_MULTI, Kernel, Role,
 };
 use janus_serializer::{DecodeOutcome, Serializer};
 use janus_types::{Command, Response};
@@ -31,6 +32,10 @@ const ERR_SLOT_MAP_MISSING: &str = "ERR slot map not configured";
 /// An optional [`AskEndpointMap`] rewrites migrating-slot domain signals into
 /// `-ASK <slot> <endpoint>`. `ASKING` sets a one-shot per-connection flag so the
 /// next keyed command may hit an IMPORTING slot on this node.
+///
+/// `WAIT` is handled at this edge so the Kernel mutex is released while polling
+/// peer acks. Each connection tracks the last write offset that emitted
+/// replication (`last_write_offset`); when unset, WAIT uses the primary tip.
 pub struct RespProtocol<S>
 where
     S: Serializer,
@@ -42,6 +47,8 @@ where
     ask_map: Option<Arc<Mutex<AskEndpointMap>>>,
     /// One-shot Redis `ASKING` flag for the next domain command on this connection.
     asking: bool,
+    /// Offset of the last successful write on this connection that replicated.
+    last_write_offset: Option<u64>,
 }
 
 impl<S> RespProtocol<S>
@@ -62,6 +69,7 @@ where
             slot_map: None,
             ask_map: None,
             asking: false,
+            last_write_offset: None,
         }
     }
 
@@ -150,18 +158,60 @@ where
         if matches!(command, Command::Asking) {
             return self.handle_asking();
         }
+        if let Command::Wait {
+            numreplicas,
+            timeout_ms,
+        } = command
+        {
+            return self.handle_wait(*numreplicas, *timeout_ms);
+        }
         let asking = self.asking;
         self.asking = false;
+        let tip_before = {
+            let kernel = lock_kernel(&self.kernel);
+            kernel.tip_offset()
+        };
         let response = {
             let mut kernel = lock_kernel(&self.kernel);
             execute_gated_asking(&mut kernel, &mut self.role, command, asking)
         };
+        let tip_after = {
+            let kernel = lock_kernel(&self.kernel);
+            kernel.tip_offset()
+        };
+        if tip_after > tip_before {
+            self.last_write_offset = Some(tip_after);
+        }
         rewrite_redirects(
             command,
             response,
             self.slot_map.as_deref(),
             self.ask_map.as_deref(),
         )
+    }
+
+    fn handle_wait(&mut self, numreplicas: u64, timeout_ms: u64) -> Response {
+        let (in_multi, progress, tip) = {
+            let kernel = lock_kernel(&self.kernel);
+            if kernel.auth_required() && self.role.is_none() {
+                return Response::Error(ERR_NOAUTH.to_string());
+            }
+            (
+                kernel.in_multi(),
+                kernel.replication_progress(),
+                kernel.tip_offset(),
+            )
+        };
+        if in_multi {
+            return Response::Error(ERR_WAIT_IN_MULTI.to_string());
+        }
+        let target = self.last_write_offset.unwrap_or(tip);
+        Response::Integer(wait_for_replicas(
+            progress.as_ref(),
+            numreplicas,
+            timeout_ms,
+            target,
+        ))
     }
 
     fn handle_asking(&mut self) -> Response {

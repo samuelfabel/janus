@@ -196,6 +196,11 @@ impl TcpReplicationSink {
         self.acked_offset.load(Ordering::SeqCst)
     }
 
+    /// Shared Ack counter for [`crate::PeerProgressRegistry`] / client `WAIT`.
+    pub fn acked_offset_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.acked_offset)
+    }
+
     /// Sync decision negotiated at connect time.
     pub fn decision(&self) -> SyncDecision {
         self.decision

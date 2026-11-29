@@ -73,11 +73,30 @@ out of service or start it as a **replica** (`accepts_writes = false`). Prefer
 partial sync when the new primary’s backlog still covers the peer offset;
 otherwise full-sync via the domain snapshot bootstrap path.
 
+## Client `WAIT` (semi-sync)
+
+RESP `WAIT <numreplicas> <timeout_ms>` (case-insensitive) blocks **only that
+client connection** until at least `numreplicas` replica peers have Ack'd an
+offset ≥ the connection's last write that emitted replication (or the primary
+tip when the connection has not written yet), or until the timeout. The reply
+is a RESP Integer: how many peers met the threshold (capped at the request).
+`timeout_ms == 0` is a single non-blocking check. With no remote sink / no
+progress handle, `WAIT` returns `0`.
+
+`WAIT` inside `MULTI` is rejected (`ERR WAIT inside MULTI is not allowed`) and
+is not queued. Full and ReadOnly connections may call `WAIT` (it does not
+mutate keys).
+
+This is an **opt-in durability knob**, not consensus: failover can still lose
+async writes that never Ack'd. Janus does not implement every Redis `WAIT`
+edge case (client pause, etc.).
+
 ## Loss window
 
 Replication is asynchronous. Writes acknowledged on the old primary that had
 not yet reached the replica can be lost across failover. Client `WAIT`
-semi-sync is a later knob and does not make the system strongly consistent.
+improves the chance a replica saw the write before promote, but does **not**
+make the system strongly consistent (CP).
 
 ## Out of scope
 

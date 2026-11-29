@@ -2,7 +2,7 @@
 //! [`Response`](janus_types::Response) via a [`StorageEngine`].
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use janus_storage::{
@@ -13,7 +13,9 @@ use janus_storage::{
 };
 use janus_types::{Command, Response};
 
-use crate::replication::{ReplicationRecord, ReplicationSink};
+use crate::replication::{
+    wait_for_replicas, ReplicationProgress, ReplicationRecord, ReplicationSink,
+};
 use crate::slot::{SlotOwnership, slot};
 
 const ERR_SAVE_FAILED: &str = "ERR save failed";
@@ -27,6 +29,8 @@ const ERR_DISCARD_WITHOUT_MULTI: &str = "ERR DISCARD without MULTI";
 const ERR_AUTH_INVALID_PASSWORD: &str = "ERR invalid password";
 const ERR_AUTH_NOT_CONFIGURED: &str = "ERR AUTH called without any password configured";
 const ERR_AUTH_IN_MULTI: &str = "ERR AUTH inside MULTI is not allowed";
+/// Stable domain error when `WAIT` is issued inside MULTI (not queued).
+pub const ERR_WAIT_IN_MULTI: &str = "ERR WAIT inside MULTI is not allowed";
 /// Stable domain error when MULTI/EXEC keys hash to different slots (no host:port).
 pub const ERR_CROSSSLOT: &str = "CROSSSLOT Keys in request don't hash to the same slot";
 /// Stable domain miss when the key's slot is not owned locally (no host:port).
@@ -80,8 +84,11 @@ impl QueuedCommand {
             | Command::Discard
             | Command::Auth { .. }
             | Command::ClusterSlots
-            | Command::Asking => {
-                unreachable!("transaction control, AUTH, CLUSTER SLOTS, and ASKING are not queued")
+            | Command::Asking
+            | Command::Wait { .. } => {
+                unreachable!(
+                    "transaction control, AUTH, CLUSTER SLOTS, ASKING, and WAIT are not queued"
+                )
             }
         }
     }
@@ -111,9 +118,10 @@ fn command_key<'a>(command: &Command<'a>) -> Option<&'a [u8]> {
         | Command::Discard
         | Command::Info
         | Command::Traces
-        |         Command::Auth { .. }
+        | Command::Auth { .. }
         | Command::ClusterSlots
-        | Command::Asking => None,
+        | Command::Asking
+        | Command::Wait { .. } => None,
     }
 }
 
@@ -150,6 +158,7 @@ fn command_span_name(command: &Command<'_>) -> &'static str {
         Command::Auth { .. } => "AUTH",
         Command::ClusterSlots => "CLUSTER",
         Command::Asking => "ASKING",
+        Command::Wait { .. } => "WAIT",
     }
 }
 
@@ -179,7 +188,8 @@ pub fn is_write(command: &Command<'_>) -> bool {
         | Command::Discard
         | Command::Auth { .. }
         | Command::ClusterSlots
-        | Command::Asking => false,
+        | Command::Asking
+        | Command::Wait { .. } => false,
     }
 }
 
@@ -258,6 +268,8 @@ pub struct Kernel {
     store: Option<Box<dyn SnapshotStore>>,
     wal: Option<WalWriter>,
     replication: Option<Box<dyn ReplicationSink>>,
+    /// Injected peer-ack / tip view for [`Command::Wait`] (composition-owned).
+    progress: Option<Arc<dyn ReplicationProgress>>,
     /// When `false`, client write commands are rejected (replica / demoted node).
     accepts_writes: bool,
     /// Slots this node owns (default: all 16384).
@@ -299,6 +311,7 @@ impl Kernel {
             store: None,
             wal: None,
             replication: None,
+            progress: None,
             accepts_writes: true,
             owned_slots: SlotOwnership::all(),
             migrating_slots: HashSet::new(),
@@ -333,6 +346,7 @@ impl Kernel {
             store: Some(store),
             wal: None,
             replication: None,
+            progress: None,
             accepts_writes: true,
             owned_slots: SlotOwnership::all(),
             migrating_slots: HashSet::new(),
@@ -361,6 +375,7 @@ impl Kernel {
             store: None,
             wal: Some(wal),
             replication: None,
+            progress: None,
             accepts_writes: true,
             owned_slots: SlotOwnership::all(),
             migrating_slots: HashSet::new(),
@@ -395,6 +410,7 @@ impl Kernel {
             store: None,
             wal: None,
             replication: Some(sink),
+            progress: None,
             accepts_writes: true,
             owned_slots: SlotOwnership::all(),
             migrating_slots: HashSet::new(),
@@ -416,6 +432,33 @@ impl Kernel {
     pub fn with_replication(mut self, sink: Box<dyn ReplicationSink>) -> Self {
         self.replication = Some(sink);
         self
+    }
+
+    /// Attach a replication progress view for [`Command::Wait`] (I4: no sockets).
+    pub fn with_replication_progress(
+        mut self,
+        progress: Arc<dyn ReplicationProgress>,
+    ) -> Self {
+        self.progress = Some(progress);
+        self
+    }
+
+    /// Shared progress handle for protocol-edge WAIT loops (lock released while waiting).
+    pub fn replication_progress(&self) -> Option<Arc<dyn ReplicationProgress>> {
+        self.progress.clone()
+    }
+
+    /// Current primary tip offset (`0` when no progress is injected).
+    pub fn tip_offset(&self) -> u64 {
+        self.progress
+            .as_ref()
+            .map(|p| p.tip_offset())
+            .unwrap_or(0)
+    }
+
+    /// Whether this Kernel is inside a MULTI transaction.
+    pub fn in_multi(&self) -> bool {
+        self.in_multi
     }
 
     /// Whether client write commands are accepted (`true` for primary / single-node).
@@ -623,6 +666,11 @@ impl Kernel {
                 self.record_span("AUTH");
                 Response::Error(ERR_AUTH_IN_MULTI.to_string())
             }
+            Command::Wait { .. } if self.in_multi => {
+                self.total_commands = self.total_commands.saturating_add(1);
+                self.record_span("WAIT");
+                Response::Error(ERR_WAIT_IN_MULTI.to_string())
+            }
             other if self.in_multi => {
                 // Queued commands do not bump total_commands until Exec applies them.
                 self.multi_queue.push(QueuedCommand::from_command(other));
@@ -761,6 +809,22 @@ impl Kernel {
             }
             // ASKING is handled in execute_inner / at the RESP edge.
             Command::Asking => Response::Empty,
+            Command::Wait {
+                numreplicas,
+                timeout_ms,
+            } => {
+                // Prefer the RESP edge wait loop (releases the Kernel mutex).
+                // Direct Kernel::execute still supports a single-shot / timed poll
+                // against the injected progress handle (target = tip when no
+                // connection-local offset is available).
+                let target = self.tip_offset();
+                Response::Integer(wait_for_replicas(
+                    self.progress.as_ref(),
+                    *numreplicas,
+                    *timeout_ms,
+                    target,
+                ))
+            }
             Command::Multi | Command::Exec | Command::Discard => {
                 unreachable!("transaction control handled in execute")
             }
@@ -2085,6 +2149,10 @@ mod tests {
             Command::Auth { password: PASSWORD },
             Command::ClusterSlots,
             Command::Asking,
+            Command::Wait {
+                numreplicas: 1,
+                timeout_ms: 0,
+            },
         ];
         for command in &writes {
             assert!(is_write(command), "{command:?} should be a write");
@@ -2092,6 +2160,39 @@ mod tests {
         for command in &non_writes {
             assert!(!is_write(command), "{command:?} should not be a write");
         }
+    }
+
+    #[test]
+    fn wait_inside_multi_is_rejected() {
+        let mut kernel = Kernel::new(MemoryStorageEngine::new());
+        assert_eq!(kernel.execute(&Command::Multi), Response::Empty);
+        assert_eq!(
+            kernel.execute(&Command::Wait {
+                numreplicas: 1,
+                timeout_ms: 100,
+            }),
+            Response::Error(ERR_WAIT_IN_MULTI.to_string())
+        );
+        assert!(kernel.in_multi());
+        assert_eq!(
+            kernel.execute(&Command::Set {
+                key: KEY,
+                value: VALUE,
+            }),
+            Response::Queued
+        );
+    }
+
+    #[test]
+    fn wait_without_progress_returns_zero() {
+        let mut kernel = Kernel::new(MemoryStorageEngine::new());
+        assert_eq!(
+            kernel.execute(&Command::Wait {
+                numreplicas: 1,
+                timeout_ms: 50,
+            }),
+            Response::Integer(0)
+        );
     }
 
     #[test]

@@ -11,7 +11,8 @@ use janus_http3::quic::Endpoint;
 use janus_kernel::{replication::ReplicationSink, Kernel};
 use janus_protocol::HttpKvProtocol;
 use janus_replication::{
-    ReplicaProgress, ReplicationBacklog, SyncDecision, TcpReplicationSink,
+    PeerProgressRegistry, ReplicaProgress, ReplicationBacklog, SyncDecision,
+    TcpReplicationSink,
 };
 use janus_storage::{
     store::{boot_load, FileSnapshotStore},
@@ -92,7 +93,10 @@ pub async fn serve_primary(
         .await
         .map_err(|err| io::Error::new(io::ErrorKind::Other, err))??;
     let decision = connected.decision;
-    let mut primary = build_primary_kernel(dbfile, wal, Box::new(connected.sink))?;
+    let registry = Arc::new(PeerProgressRegistry::new(connected.sink.backlog()));
+    registry.register_peer(connected.sink.acked_offset_handle());
+    let mut primary = build_primary_kernel(dbfile, wal, Box::new(connected.sink))?
+        .with_replication_progress(registry);
     if decision == SyncDecision::Full {
         primary.bootstrap_replica().map_err(|_| {
             io::Error::new(io::ErrorKind::Other, "ERR replication bootstrap failed")

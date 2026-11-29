@@ -21,6 +21,7 @@ pub mod authority;
 pub mod backlog;
 pub mod framing;
 pub mod health;
+pub mod peer_progress;
 pub mod progress;
 pub mod sink;
 pub mod supervisor;
@@ -34,6 +35,7 @@ pub use framing::{
     decode_payload, encode, encode_frame, encode_snapshot, DecodeError, Frame, SyncMode,
 };
 pub use health::{probe_tcp, wait_until_dead, ProbeResult};
+pub use peer_progress::PeerProgressRegistry;
 pub use progress::ReplicaProgress;
 pub use sink::{ConnectedSink, FailingTcpReplicationSink, TcpReplicationSink};
 pub use supervisor::{

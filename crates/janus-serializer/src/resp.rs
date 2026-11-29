@@ -1,5 +1,6 @@
 //! RESP2 subset codec for SET / GET / DEL(DELETE) / EXPIRE / TTL / SAVE /
-//! MULTI / EXEC / DISCARD / INFO / TRACES / AUTH / CLUSTER SLOTS / ASKING.
+//! MULTI / EXEC / DISCARD / INFO / TRACES / AUTH / CLUSTER SLOTS / ASKING /
+//! WAIT.
 
 use janus_types::{Command, Response};
 
@@ -341,6 +342,48 @@ impl Serializer for RespSerializer {
                 }
                 DecodeOutcome::Ok {
                     command: Command::Asking,
+                    consumed: cursor,
+                }
+            }
+            b"WAIT" => {
+                if arg_count != 3 {
+                    return DecodeOutcome::Invalid {
+                        message: "WAIT arity",
+                    };
+                }
+                let numreplicas_bytes = match read_bulk(input, &mut cursor) {
+                    BulkRead::Ok(v) => v,
+                    BulkRead::Incomplete => return DecodeOutcome::Incomplete,
+                    BulkRead::Invalid => {
+                        return DecodeOutcome::Invalid {
+                            message: "invalid WAIT numreplicas",
+                        }
+                    }
+                };
+                let timeout_bytes = match read_bulk(input, &mut cursor) {
+                    BulkRead::Ok(v) => v,
+                    BulkRead::Incomplete => return DecodeOutcome::Incomplete,
+                    BulkRead::Invalid => {
+                        return DecodeOutcome::Invalid {
+                            message: "invalid WAIT timeout",
+                        }
+                    }
+                };
+                let Ok(numreplicas) = parse_u64_decimal(numreplicas_bytes) else {
+                    return DecodeOutcome::Invalid {
+                        message: "WAIT numreplicas parse",
+                    };
+                };
+                let Ok(timeout_ms) = parse_u64_decimal(timeout_bytes) else {
+                    return DecodeOutcome::Invalid {
+                        message: "WAIT timeout parse",
+                    };
+                };
+                DecodeOutcome::Ok {
+                    command: Command::Wait {
+                        numreplicas,
+                        timeout_ms,
+                    },
                     consumed: cursor,
                 }
             }
@@ -1088,6 +1131,44 @@ mod tests {
             DecodeOutcome::Invalid {
                 message: "ASKING arity"
             }
+        );
+    }
+
+    #[test]
+    fn decode_wait_fixture() {
+        let s = RespSerializer;
+        const WAIT: &[u8] = b"*3\r\n$4\r\nWAIT\r\n$1\r\n1\r\n$4\r\n1000\r\n";
+        match s.decode_one(WAIT) {
+            DecodeOutcome::Ok {
+                command:
+                    Command::Wait {
+                        numreplicas: 1,
+                        timeout_ms: 1000,
+                    },
+                consumed,
+            } => assert_eq!(consumed, WAIT.len()),
+            other => panic!("unexpected {other:?}"),
+        }
+        match s.decode_one(b"*3\r\n$4\r\nwait\r\n$1\r\n2\r\n$1\r\n0\r\n") {
+            DecodeOutcome::Ok {
+                command:
+                    Command::Wait {
+                        numreplicas: 2,
+                        timeout_ms: 0,
+                    },
+                ..
+            } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(
+            s.decode_one(b"*2\r\n$4\r\nWAIT\r\n$1\r\n1\r\n"),
+            DecodeOutcome::Invalid {
+                message: "WAIT arity"
+            }
+        );
+        assert_eq!(
+            s.encode(&Response::Integer(1)),
+            b":1\r\n"
         );
     }
 

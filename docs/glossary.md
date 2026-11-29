@@ -216,6 +216,12 @@ Client writes on a replica are rejected until promotion.
 
 ---
 
+# WAIT (semi-sync)
+
+Client command that waits for a configurable number of replicas to acknowledge
+the connection's last replicated write (or the primary tip). Opt-in durability
+knob; does not provide strong consistency or replace consensus.
+
 # Config authority
 
 Control-plane component (outside the Kernel) that publishes the current primary

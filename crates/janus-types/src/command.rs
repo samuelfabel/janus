@@ -40,4 +40,10 @@ pub enum Command<'a> {
     /// Handled at the RESP protocol edge as a per-connection flag; the Kernel
     /// never stores host:port.
     Asking,
+    /// Wait until `numreplicas` peers have acked at least this connection's
+    /// last write offset (or the primary tip), or until `timeout_ms` elapses.
+    ///
+    /// Semi-sync durability knob (Redis `WAIT` subset). Does not make the
+    /// system strongly consistent. Not valid inside MULTI.
+    Wait { numreplicas: u64, timeout_ms: u64 },
 }

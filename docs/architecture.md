@@ -250,6 +250,11 @@ records) with monotonic offsets per `replication_epoch`. Promotion increments th
 epoch and clears the backlog. The replica wire is not Redis `PSYNC`. See
 [ops-ha.md](ops-ha.md).
 
+**Client `WAIT`:** RESP `WAIT numreplicas timeout_ms` polls injected peer Ack
+progress (Kernel stays socket-blind). The protocol edge releases the Kernel
+mutex while waiting so other connections stay responsive. Semi-sync only — not
+Raft / quorum. See [ops-ha.md](ops-ha.md).
+
 **Single-shard HA:** a control-plane supervisor (in-process or ops harness) probes the
 primary endpoint, promotes a replica by stopping stream apply, enabling client writes,
 bumping the replication epoch, and publishing the new RESP endpoint via

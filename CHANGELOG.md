@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Replica partial sync: limited primary backlog (default 1024 records) with monotonic `(replication_epoch, offset)`, Hello/Sync/Ack wire frames, PARTIAL delta vs FULL snapshot handshake, epoch bump on promote; docs in `docs/ops-ha.md`; e2e in `tests/replica_partial_sync_e2e.rs` (not Redis `PSYNC`)
 - Operable slot resharding: Kernel MIGRATING / IMPORTING states, filtered slot export/import, RESP `-ASK` / `ASKING`, post-migration `-MOVED` via updatable `SlotEndpointMap` + `AskEndpointMap`; docs in `docs/cluster-client.md`; e2e in `tests/cluster_ask_e2e.rs` (no gossip / proxy / auto-rebalance)
 - Redis Cluster client subset at the RESP edge: composition-owned `SlotEndpointMap`, `-MOVED <slot> <endpoint>` rewrite of domain ownership misses, stable `-CROSSSLOT …` encoding, `CLUSTER SLOTS` discovery; docs in `docs/cluster-client.md`; e2e in `tests/cluster_moved_e2e.rs` (no gossip / proxy)
 - Domain slot map: Redis-compatible `key → slot` (CRC16 / 16384 + hash tags), Kernel `SlotOwnership` (default all slots), stable `ERR slot not owned` and `CROSSSLOT …` without host:port; unit tests in `janus-kernel` (no RESP `-MOVED` / cluster gossip)

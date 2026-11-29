@@ -230,24 +230,31 @@ No subsystem should require modifications in unrelated modules.
 # Replica wire
 
 When `--role primary` is set, the composition root attaches a `TcpReplicationSink` that
-connects to `--replica-peer`, runs a full-sync handoff (`Kernel::bootstrap_replica`:
-domain snapshot bytes from `export_snapshot`, framed as a Snapshot message), then
-streams each `ReplicationRecord`. When `--role replica` is set, a second Tokio listener
-on `--replica-bind` accepts that channel, imports a valid snapshot into storage, and
-applies catch-up records through `apply_replication_record`. The Kernel stays
-network-blind: it calls `ReplicationSink::send_snapshot` / `replicate` without knowing
-TCP. Framing decode errors, invalid snapshots (refused before import), or apply errors
-close the replica session; a failed send on the primary surfaces as
+connects to `--replica-peer`, completes a Hello / Sync handshake, and either
+**PARTIAL**-streams backlog records or runs a **FULL** sync handoff
+(`Kernel::bootstrap_replica`: domain snapshot bytes from `export_snapshot`, framed as a
+Snapshot message) before streaming further `ReplicationRecord` values. When `--role
+replica` is set, a second Tokio listener on `--replica-bind` accepts that channel,
+announces `(replication_epoch, offset)`, imports a snapshot when Sync says FULL, and
+applies catch-up records through `apply_replication_record` while Acking progress. The
+Kernel stays network-blind: it calls `ReplicationSink::send_snapshot` / `replicate`
+without knowing TCP. Framing decode errors, invalid snapshots (refused before import),
+or apply errors close the replica session; a failed send on the primary surfaces as
 `ERR replication failed` without rolling back the local write.
 
 **Bootstrap vs local SAVE:** full sync reuses the `JANUSNAP` codec as a wire payload.
 It does not require a shared filesystem or reading the operator’s `--dbfile` SAVE path.
 
+**Backlog / offset:** the primary keeps a limited in-memory backlog (default 1024
+records) with monotonic offsets per `replication_epoch`. Promotion increments the
+epoch and clears the backlog. The replica wire is not Redis `PSYNC`. See
+[ops-ha.md](ops-ha.md).
+
 **Single-shard HA:** a control-plane supervisor (in-process or ops harness) probes the
-primary endpoint, promotes a replica by stopping stream apply and enabling client
-writes, and publishes the new RESP endpoint via `ConfigAuthority`. The Kernel does
-not run Raft, gossip, or Sentinel. See [ops-ha.md](ops-ha.md). Partial sync /
-backlog offsets remain out of scope.
+primary endpoint, promotes a replica by stopping stream apply, enabling client writes,
+bumping the replication epoch, and publishing the new RESP endpoint via
+`ConfigAuthority`. The Kernel does not run Raft, gossip, or Sentinel. See
+[ops-ha.md](ops-ha.md).
 
 **Domain slots:** the Kernel maps keys to Redis Cluster slots (`CRC16` mod 16384
 with `{hash tags}`) and may restrict local ownership via composition. Keys

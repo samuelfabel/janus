@@ -225,7 +225,7 @@ async fn main() {
                 eprintln!("janus: Cap'n Proto RPC listening on {}", config.capnp_bind);
                 eprintln!("janus: gRPC listening on {}", config.grpc_bind);
                 eprintln!("janus: REST listening on {}", config.rest_bind);
-                janus::serve_with_all_protocols(
+                janus::serve_with_all_protocols_cluster_config(
                     resp_listener,
                     capnp_listener,
                     grpc_listener,

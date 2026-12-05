@@ -1,3 +1,5 @@
+use janus_kernel::{SlotOwnership, SLOT_COUNT};
+use janus_protocol::SlotEndpointMap;
 use std::{env, path::PathBuf, process};
 #[cfg(any(feature = "capnp", feature = "grpc", feature = "rest"))]
 use tokio::net::TcpListener;
@@ -26,6 +28,8 @@ struct Config {
     role: Role,
     replica_bind: Option<String>,
     replica_peer: Option<String>,
+    owned_slots: SlotOwnership,
+    slot_map: Option<SlotEndpointMap>,
 }
 
 #[tokio::main]
@@ -83,7 +87,15 @@ async fn main() {
                 .expect("primary requires replica peer");
             eprintln!("janus: primary RESP listening on {}", config.bind);
             eprintln!("janus: replicating to {peer}");
-            janus::listen_primary(&config.bind, peer, config.dbfile, config.wal).await
+            janus::listen_primary_with_cluster_config(
+                &config.bind,
+                peer,
+                config.dbfile,
+                config.wal,
+                config.owned_slots,
+                config.slot_map,
+            )
+            .await
         }
         Role::Replica => {
             let replica_bind = config
@@ -92,15 +104,38 @@ async fn main() {
                 .expect("replica requires replica bind");
             eprintln!("janus: replica RESP listening on {}", config.bind);
             eprintln!("janus: replica wire listening on {replica_bind}");
-            janus::listen_replica(&config.bind, replica_bind, config.dbfile, config.wal).await
+            janus::listen_replica_with_cluster_config(
+                &config.bind,
+                replica_bind,
+                config.dbfile,
+                config.wal,
+                config.owned_slots,
+                config.slot_map,
+            )
+            .await
         }
         Role::Single => match config.protocol.as_str() {
-            "resp" => janus::listen(&config.bind, config.dbfile, config.wal).await,
+            "resp" => {
+                janus::listen_with_cluster_config(
+                    &config.bind,
+                    config.dbfile,
+                    config.wal,
+                    config.owned_slots,
+                    config.slot_map,
+                )
+                .await
+            }
             #[cfg(feature = "rest")]
             "rest" => match TcpListener::bind(&config.rest_bind).await {
                 Ok(listener) => {
                     eprintln!("janus: REST listening on {}", config.rest_bind);
-                    janus::serve_with_rest(listener, config.dbfile, config.wal).await
+                    janus::serve_with_rest_cluster_config(
+                        listener,
+                        config.dbfile,
+                        config.wal,
+                        config.owned_slots,
+                    )
+                    .await
                 }
                 Err(error) => Err(error),
             },
@@ -110,14 +145,27 @@ async fn main() {
                 let rest_listener = bind_or_exit(&config.rest_bind, "REST").await;
                 eprintln!("janus: RESP listening on {}", config.bind);
                 eprintln!("janus: REST listening on {}", config.rest_bind);
-                janus::serve_with_resp_and_rest(resp_listener, rest_listener, config.dbfile, config.wal)
-                    .await
+                janus::serve_with_resp_and_rest_cluster_config(
+                    resp_listener,
+                    rest_listener,
+                    config.dbfile,
+                    config.wal,
+                    config.owned_slots,
+                    config.slot_map,
+                )
+                .await
             }
             #[cfg(feature = "capnp")]
             "capnp" => match TcpListener::bind(&config.capnp_bind).await {
                 Ok(listener) => {
                     eprintln!("janus: Cap'n Proto RPC listening on {}", config.capnp_bind);
-                    janus::serve_with_capnp(listener, config.dbfile, config.wal).await
+                    janus::serve_with_capnp_cluster_config(
+                        listener,
+                        config.dbfile,
+                        config.wal,
+                        config.owned_slots,
+                    )
+                    .await
                 }
                 Err(error) => Err(error),
             },
@@ -127,14 +175,27 @@ async fn main() {
                 let capnp_listener = bind_or_exit(&config.capnp_bind, "Cap'n Proto RPC").await;
                 eprintln!("janus: RESP listening on {}", config.bind);
                 eprintln!("janus: Cap'n Proto RPC listening on {}", config.capnp_bind);
-                janus::serve_with_protocols(resp_listener, capnp_listener, config.dbfile, config.wal)
-                    .await
+                janus::serve_with_protocols_cluster_config(
+                    resp_listener,
+                    capnp_listener,
+                    config.dbfile,
+                    config.wal,
+                    config.owned_slots,
+                    config.slot_map,
+                )
+                .await
             }
             #[cfg(feature = "grpc")]
             "grpc" => match TcpListener::bind(&config.grpc_bind).await {
                 Ok(listener) => {
                     eprintln!("janus: gRPC listening on {}", config.grpc_bind);
-                    janus::serve_with_grpc(listener, config.dbfile, config.wal).await
+                    janus::serve_with_grpc_cluster_config(
+                        listener,
+                        config.dbfile,
+                        config.wal,
+                        config.owned_slots,
+                    )
+                    .await
                 }
                 Err(error) => Err(error),
             },
@@ -144,8 +205,15 @@ async fn main() {
                 let grpc_listener = bind_or_exit(&config.grpc_bind, "gRPC").await;
                 eprintln!("janus: RESP listening on {}", config.bind);
                 eprintln!("janus: gRPC listening on {}", config.grpc_bind);
-                janus::serve_with_resp_and_grpc(resp_listener, grpc_listener, config.dbfile, config.wal)
-                    .await
+                janus::serve_with_resp_and_grpc_cluster_config(
+                    resp_listener,
+                    grpc_listener,
+                    config.dbfile,
+                    config.wal,
+                    config.owned_slots,
+                    config.slot_map,
+                )
+                .await
             }
             #[cfg(all(feature = "capnp", feature = "grpc", feature = "rest"))]
             "all" => {
@@ -157,13 +225,15 @@ async fn main() {
                 eprintln!("janus: Cap'n Proto RPC listening on {}", config.capnp_bind);
                 eprintln!("janus: gRPC listening on {}", config.grpc_bind);
                 eprintln!("janus: REST listening on {}", config.rest_bind);
-                janus::serve_with_all_protocols(
+                janus::serve_with_all_protocols_cluster_config(
                     resp_listener,
                     capnp_listener,
                     grpc_listener,
                     rest_listener,
                     config.dbfile,
                     config.wal,
+                    config.owned_slots,
+                    config.slot_map,
                 )
                 .await
             }
@@ -193,6 +263,13 @@ async fn bind_or_exit(address: &str, protocol: &str) -> TcpListener {
 /// `--dbfile` / `JANUS_DBFILE` and `--wal` / `JANUS_WAL` cannot both be set
 /// (`ERR conflicting persistence`).
 fn resolve_config(args: Vec<String>) -> Result<Config, i32> {
+    resolve_config_with_env(args, |key| env::var(key).ok())
+}
+
+fn resolve_config_with_env(
+    args: Vec<String>,
+    mut env_value: impl FnMut(&str) -> Option<String>,
+) -> Result<Config, i32> {
     let mut protocol_from_cli: Option<String> = None;
     let mut bind_from_cli: Option<String> = None;
     let mut capnp_bind_from_cli: Option<String> = None;
@@ -203,6 +280,8 @@ fn resolve_config(args: Vec<String>) -> Result<Config, i32> {
     let mut role_from_cli: Option<String> = None;
     let mut replica_bind_from_cli: Option<String> = None;
     let mut replica_peer_from_cli: Option<String> = None;
+    let mut owned_slots_from_cli: Option<String> = None;
+    let mut slot_map_from_cli: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -308,6 +387,30 @@ fn resolve_config(args: Vec<String>) -> Result<Config, i32> {
                     Some(other.trim_start_matches("--replica-peer=").to_string());
                 i += 1;
             }
+            "--owned-slots" => {
+                let value = args.get(i + 1).cloned().ok_or_else(|| {
+                    eprintln!("janus: --owned-slots requires slot numbers or ranges");
+                    2
+                })?;
+                owned_slots_from_cli = Some(value);
+                i += 2;
+            }
+            other if other.starts_with("--owned-slots=") => {
+                owned_slots_from_cli = Some(other.trim_start_matches("--owned-slots=").to_string());
+                i += 1;
+            }
+            "--slot-map" => {
+                let value = args.get(i + 1).cloned().ok_or_else(|| {
+                    eprintln!("janus: --slot-map requires ranges in start-end=host:port form");
+                    2
+                })?;
+                slot_map_from_cli = Some(value);
+                i += 2;
+            }
+            other if other.starts_with("--slot-map=") => {
+                slot_map_from_cli = Some(other.trim_start_matches("--slot-map=").to_string());
+                i += 1;
+            }
             "--dbfile" => {
                 let value = args.get(i + 1).cloned().ok_or_else(|| {
                     eprintln!("janus: --dbfile requires a path");
@@ -341,11 +444,11 @@ fn resolve_config(args: Vec<String>) -> Result<Config, i32> {
     }
 
     let bind = bind_from_cli
-        .or_else(|| env::var("JANUS_BIND").ok())
+        .or_else(|| env_value("JANUS_BIND"))
         .unwrap_or_else(|| DEFAULT_BIND.to_string());
 
     let protocol = protocol_from_cli
-        .or_else(|| env::var("JANUS_PROTOCOL").ok())
+        .or_else(|| env_value("JANUS_PROTOCOL"))
         .unwrap_or_else(|| "resp".to_string());
     if !matches!(
         protocol.as_str(),
@@ -355,24 +458,24 @@ fn resolve_config(args: Vec<String>) -> Result<Config, i32> {
         return Err(2);
     }
     let capnp_bind = capnp_bind_from_cli
-        .or_else(|| env::var("JANUS_CAPNP_BIND").ok())
+        .or_else(|| env_value("JANUS_CAPNP_BIND"))
         .unwrap_or_else(|| DEFAULT_CAPNP_BIND.to_string());
     let grpc_bind = grpc_bind_from_cli
-        .or_else(|| env::var("JANUS_GRPC_BIND").ok())
+        .or_else(|| env_value("JANUS_GRPC_BIND"))
         .unwrap_or_else(|| DEFAULT_GRPC_BIND.to_string());
     let rest_bind = rest_bind_from_cli
-        .or_else(|| env::var("JANUS_REST_BIND").ok())
+        .or_else(|| env_value("JANUS_REST_BIND"))
         .unwrap_or_else(|| DEFAULT_REST_BIND.to_string());
 
-    let dbfile = dbfile_from_cli.or_else(|| env::var("JANUS_DBFILE").ok().map(PathBuf::from));
-    let wal = wal_from_cli.or_else(|| env::var("JANUS_WAL").ok().map(PathBuf::from));
+    let dbfile = dbfile_from_cli.or_else(|| env_value("JANUS_DBFILE").map(PathBuf::from));
+    let wal = wal_from_cli.or_else(|| env_value("JANUS_WAL").map(PathBuf::from));
 
     if dbfile.is_some() && wal.is_some() {
         eprintln!("janus: ERR conflicting persistence (--dbfile and --wal)");
         return Err(2);
     }
 
-    let role_raw = role_from_cli.or_else(|| env::var("JANUS_ROLE").ok());
+    let role_raw = role_from_cli.or_else(|| env_value("JANUS_ROLE"));
     let role = match role_raw.as_deref() {
         None => Role::Single,
         Some("primary") => Role::Primary,
@@ -383,15 +486,44 @@ fn resolve_config(args: Vec<String>) -> Result<Config, i32> {
         }
     };
 
-    let replica_bind = replica_bind_from_cli.or_else(|| env::var("JANUS_REPLICA_BIND").ok());
-    let replica_peer = replica_peer_from_cli.or_else(|| env::var("JANUS_REPLICA_PEER").ok());
+    let replica_bind = replica_bind_from_cli.or_else(|| env_value("JANUS_REPLICA_BIND"));
+    let replica_peer = replica_peer_from_cli.or_else(|| env_value("JANUS_REPLICA_PEER"));
 
+    let owned_slots_raw = cli_or_env(owned_slots_from_cli, env_value("JANUS_OWNED_SLOTS"));
+    let owned_slots = match owned_slots_raw
+        .as_deref()
+        .map(parse_owned_slots)
+        .transpose()
+    {
+        Ok(Some(ownership)) => ownership,
+        Ok(None) => SlotOwnership::all(),
+        Err(error) => {
+            eprintln!("janus: invalid --owned-slots / JANUS_OWNED_SLOTS: {error}");
+            return Err(2);
+        }
+    };
+    let slot_map_raw = cli_or_env(slot_map_from_cli, env_value("JANUS_SLOT_MAP"));
+    let slot_map = match slot_map_raw.as_deref().map(parse_slot_map).transpose() {
+        Ok(map) => map.flatten(),
+        Err(error) => {
+            eprintln!("janus: invalid --slot-map / JANUS_SLOT_MAP: {error}");
+            return Err(2);
+        }
+    };
+
+    if slot_map.is_some()
+        && !matches!(
+            protocol.as_str(),
+            "resp" | "both" | "resp+grpc" | "resp+rest" | "all"
+        )
+    {
+        eprintln!("janus: --slot-map requires a protocol mode with RESP");
+        return Err(2);
+    }
     match role {
         Role::Single => {
             if replica_bind.is_some() || replica_peer.is_some() {
-                eprintln!(
-                    "janus: --replica-bind / --replica-peer require --role primary|replica"
-                );
+                eprintln!("janus: --replica-bind / --replica-peer require --role primary|replica");
                 return Err(2);
             }
         }
@@ -428,7 +560,103 @@ fn resolve_config(args: Vec<String>) -> Result<Config, i32> {
         role,
         replica_bind,
         replica_peer,
+        owned_slots,
+        slot_map,
     })
+}
+
+fn cli_or_env(cli: Option<String>, env: Option<String>) -> Option<String> {
+    cli.or(env).filter(|value| !value.trim().is_empty())
+}
+
+fn parse_owned_slots(value: &str) -> Result<SlotOwnership, String> {
+    let mut owned = vec![false; usize::from(SLOT_COUNT)];
+    for item in value.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            return Err("empty slot range".into());
+        }
+        let (start, end) = parse_slot_range(item)?;
+        for slot in start..=end {
+            let entry = &mut owned[usize::from(slot)];
+            if *entry {
+                return Err(format!("owned slot ranges overlap at slot {slot}"));
+            }
+            *entry = true;
+        }
+    }
+    Ok(SlotOwnership::from_slots(
+        owned
+            .into_iter()
+            .enumerate()
+            .filter_map(|(slot, owns)| owns.then_some(slot as u16)),
+    ))
+}
+
+fn parse_slot_map(value: &str) -> Result<Option<SlotEndpointMap>, String> {
+    if value.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut ranges = Vec::new();
+    for item in value.split(',') {
+        let item = item.trim();
+        if item.matches('=').count() != 1 {
+            return Err(format!("expected start-end=host:port, found '{item}'"));
+        }
+        let (range, endpoint) = item
+            .split_once('=')
+            .ok_or_else(|| format!("expected start-end=host:port, found '{item}'"))?;
+        if range.matches('-').count() != 1 {
+            return Err(format!("expected slot range start-end, found '{range}'"));
+        }
+        let (start, end) = parse_slot_range(range)?;
+        validate_endpoint(endpoint)?;
+        ranges.push((start, end, endpoint.trim().to_string()));
+    }
+    Ok(Some(SlotEndpointMap::from_ranges(ranges)))
+}
+
+fn parse_slot_range(value: &str) -> Result<(u16, u16), String> {
+    let (start, end) = match value.split_once('-') {
+        Some((start, end)) => (parse_slot_number(start)?, parse_slot_number(end)?),
+        None => {
+            let slot = parse_slot_number(value)?;
+            (slot, slot)
+        }
+    };
+    if start > end {
+        return Err(format!("range start {start} exceeds end {end}"));
+    }
+    Ok((start, end))
+}
+
+fn parse_slot_number(value: &str) -> Result<u16, String> {
+    let slot: u32 = value
+        .parse()
+        .map_err(|_| format!("invalid slot number '{value}'"))?;
+    if slot >= u32::from(SLOT_COUNT) {
+        return Err(format!("slot {slot} exceeds {}", SLOT_COUNT - 1));
+    }
+    Ok(slot as u16)
+}
+
+fn validate_endpoint(value: &str) -> Result<(), String> {
+    let endpoint = value.trim();
+    let (host, port) = endpoint
+        .rsplit_once(':')
+        .ok_or_else(|| format!("endpoint '{endpoint}' must use host:port"))?;
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "endpoint '{endpoint}' has an empty or invalid host"
+        ));
+    }
+    if host.starts_with('[') != host.ends_with(']') {
+        return Err(format!("endpoint '{endpoint}' has invalid bracketed host"));
+    }
+    let _: u16 = port
+        .parse()
+        .map_err(|_| format!("endpoint '{endpoint}' has an invalid port"))?;
+    Ok(())
 }
 
 fn print_help() {
@@ -437,7 +665,7 @@ fn print_help() {
 Janus — modular data kernel
 
 USAGE:
-    janus [--protocol <resp|capnp|grpc|rest|both|resp+grpc|resp+rest|all>] [--bind <ADDR>] [--capnp-bind <ADDR>] [--grpc-bind <ADDR>] [--rest-bind <ADDR>] [--role <primary|replica>] [--replica-bind <ADDR>] [--replica-peer <ADDR>] [--dbfile <PATH> | --wal <PATH>]
+    janus [--protocol <resp|capnp|grpc|rest|both|resp+grpc|resp+rest|all>] [--bind <ADDR>] [--capnp-bind <ADDR>] [--grpc-bind <ADDR>] [--rest-bind <ADDR>] [--role <primary|replica>] [--replica-bind <ADDR>] [--replica-peer <ADDR>] [--owned-slots <RANGES>] [--slot-map <RANGES>] [--dbfile <PATH> | --wal <PATH>]
 
 OPTIONS:
     --bind <ADDR>     Listen address (default: {DEFAULT_BIND})
@@ -448,6 +676,8 @@ OPTIONS:
     --role <MODE>     Runtime role: primary (emit replica wire) or replica (accept + apply); omit for single-node
     --replica-bind <ADDR> Replica-wire listen address (required with --role replica; distinct from --bind)
     --replica-peer <ADDR> Primary connects here to push replica frames (required with --role primary)
+    --owned-slots <RANGES> Locally owned slots (for example 0-8191,8192-16383)
+    --slot-map <RANGES>   Client-visible RESP map (for example 0-8191=janus-a:6380)
     --dbfile <PATH>   Snapshot file for SAVE / boot load (optional)
     --wal <PATH>      Append-only WAL for mutation replay on boot (optional)
     -h, --help        Show help
@@ -461,6 +691,8 @@ ENVIRONMENT:
     JANUS_ROLE         Runtime role when --role is not set
     JANUS_REPLICA_BIND Replica-wire address when --replica-bind is not set
     JANUS_REPLICA_PEER Replica peer when --replica-peer is not set
+    JANUS_OWNED_SLOTS  Locally owned slot ranges when --owned-slots is not set
+    JANUS_SLOT_MAP     Client-visible RESP slot map when --slot-map is not set
     JANUS_DBFILE      Snapshot path when --dbfile is not set
     JANUS_WAL         WAL path when --wal is not set
 
@@ -488,6 +720,8 @@ mod cli_tests {
         assert_eq!(cfg.role, Role::Single);
         assert!(cfg.replica_bind.is_none());
         assert!(cfg.replica_peer.is_none());
+        assert!(cfg.owned_slots.is_full());
+        assert!(cfg.slot_map.is_none());
     }
 
     #[test]
@@ -567,6 +801,119 @@ mod cli_tests {
         ])
         .unwrap_err();
         assert_eq!(err, 2);
+    }
+
+    #[test]
+    fn resolve_config_accepts_owned_slots_and_slot_map() {
+        let cfg = resolve_config(vec![
+            "--owned-slots=0-100,200,300-400".into(),
+            "--slot-map=0-8191=janus-a:6380,8192-16383=janus-b:6380".into(),
+        ])
+        .unwrap();
+        assert!(cfg.owned_slots.contains(0));
+        assert!(cfg.owned_slots.contains(200));
+        assert!(!cfg.owned_slots.contains(201));
+        let map = cfg.slot_map.expect("slot map");
+        assert_eq!(map.endpoint_for_slot(0), Some("janus-a:6380"));
+        assert_eq!(map.endpoint_for_slot(8192), Some("janus-b:6380"));
+    }
+
+    #[test]
+    fn ownership_can_be_configured_without_a_resp_edge() {
+        let cfg = resolve_config_with_env(
+            vec!["--protocol=rest".into(), "--owned-slots=0-8191".into()],
+            |_| None,
+        )
+        .unwrap();
+        assert!(cfg.owned_slots.contains(0));
+        assert!(!cfg.owned_slots.contains(8192));
+        assert!(cfg.slot_map.is_none());
+    }
+
+    #[test]
+    fn endpoint_map_requires_a_resp_edge() {
+        let result = resolve_config_with_env(
+            vec![
+                "--protocol=rest".into(),
+                "--slot-map=0-16383=node:6380".into(),
+            ],
+            |_| None,
+        );
+        assert_eq!(result.unwrap_err(), 2);
+    }
+
+    #[test]
+    fn cli_value_takes_precedence_over_environment_value() {
+        assert_eq!(
+            cli_or_env(Some("1-10".into()), Some("11-20".into())),
+            Some("1-10".into())
+        );
+        assert_eq!(cli_or_env(None, Some("11-20".into())), Some("11-20".into()));
+        assert_eq!(cli_or_env(None, Some("  ".into())), None);
+    }
+
+    #[test]
+    fn slot_config_reads_environment_and_cli_overrides_it() {
+        let env_value = |key: &str| match key {
+            "JANUS_OWNED_SLOTS" => Some("0-10".into()),
+            "JANUS_SLOT_MAP" => Some("0-16383=env-node:6380".into()),
+            _ => None,
+        };
+        let from_env = resolve_config_with_env(vec![], env_value).unwrap();
+        assert!(from_env.owned_slots.contains(10));
+        assert!(!from_env.owned_slots.contains(11));
+        assert_eq!(
+            from_env.slot_map.unwrap().endpoint_for_slot(0),
+            Some("env-node:6380")
+        );
+
+        let from_cli = resolve_config_with_env(
+            vec![
+                "--owned-slots=20-30".into(),
+                "--slot-map=0-16383=cli-node:6380".into(),
+            ],
+            env_value,
+        )
+        .unwrap();
+        assert!(!from_cli.owned_slots.contains(10));
+        assert!(from_cli.owned_slots.contains(20));
+        assert_eq!(
+            from_cli.slot_map.unwrap().endpoint_for_slot(0),
+            Some("cli-node:6380")
+        );
+    }
+
+    #[test]
+    fn invalid_slot_config_is_rejected_during_config_resolution() {
+        let result = resolve_config_with_env(vec!["--owned-slots=0-16384".into()], |_| None);
+        assert_eq!(result.unwrap_err(), 2);
+    }
+
+    #[test]
+    fn owned_slots_parser_rejects_invalid_and_overlapping_ranges() {
+        for value in ["8-2", "16384", "0-10,10-20", "1,,2", "abc"] {
+            assert!(parse_owned_slots(value).is_err(), "accepted {value}");
+        }
+    }
+
+    #[test]
+    fn slot_map_parser_rejects_invalid_ranges_and_endpoints() {
+        for value in [
+            "8-2=janus:6380",
+            "16384-16385=janus:6380",
+            "0-10=janus",
+            "0-10=:6380",
+            "0-10=janus:port",
+            "0=janus:6380",
+            "0-10=janus=name:6380",
+        ] {
+            assert!(parse_slot_map(value).is_err(), "accepted {value}");
+        }
+    }
+
+    #[test]
+    fn empty_slot_map_is_unconfigured() {
+        assert!(parse_slot_map("").unwrap().is_none());
     }
 
     #[test]

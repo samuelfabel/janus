@@ -107,6 +107,37 @@ ownership misses stay as the domain `-ERR slot not owned` string.
 Default single-node processes own every slot; clients never see `-MOVED` until
 composition restricts ownership and supplies endpoints.
 
+## Runtime configuration
+
+The server accepts slot ownership and client-visible topology through CLI flags
+or environment variables. CLI values take precedence.
+
+```sh
+janus --bind 0.0.0.0:6380 \
+  --owned-slots 0-16383 \
+  --slot-map 0-16383=cache.example.net:6380
+```
+
+For two shards, configure each process with its local ownership and the complete
+topology:
+
+```sh
+janus --bind 0.0.0.0:6380 \
+  --owned-slots 0-8191 \
+  --slot-map 0-8191=janus-a.internal:6380,8192-16383=janus-b.internal:6380
+
+janus --bind 0.0.0.0:6380 \
+  --owned-slots 8192-16383 \
+  --slot-map 0-8191=janus-a.internal:6380,8192-16383=janus-b.internal:6380
+```
+
+The slot map endpoints are addresses advertised to clients. They may differ
+from each process's bind address. `JANUS_OWNED_SLOTS` and `JANUS_SLOT_MAP` set
+the same values when flags are omitted. Without either setting, a process keeps
+full slot ownership and no endpoint map. Slot ownership applies to the shared
+Kernel regardless of its client protocol; the endpoint map is used only by the
+RESP edge and requires a protocol mode that includes RESP.
+
 ## Ops procedure (resharding one slot)
 
 1. Authority marks source **MIGRATING** and destination **IMPORTING**; publish

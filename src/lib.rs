@@ -8,20 +8,21 @@ use std::{
 };
 
 use janus_http3::quic::Endpoint;
-use janus_kernel::{replication::ReplicationSink, Kernel};
-use janus_protocol::HttpKvProtocol;
+use janus_kernel::{replication::ReplicationSink, Kernel, SlotOwnership};
+use janus_protocol::{HttpKvProtocol, RespProtocol, SlotEndpointMap};
 use janus_replication::{
     PeerProgressRegistry, ReconnectPolicy, ReconnectingTcpReplicationSink, ReplicaProgress,
     ReplicationBacklog, SyncDecision,
 };
+use janus_serializer::RespSerializer;
 use janus_storage::{
     store::{boot_load, FileSnapshotStore},
     wal::boot_wal,
     MemoryStorageEngine, StorageEngine,
 };
-use tokio::{net::TcpListener, sync::watch};
 #[cfg(feature = "capnp")]
 use tokio::task::LocalSet;
+use tokio::{net::TcpListener, sync::watch};
 
 /// Default production storage plugin (`MemoryStorageEngine`).
 ///
@@ -91,8 +92,14 @@ pub async fn serve_primary(
     dbfile: Option<PathBuf>,
     wal: Option<PathBuf>,
 ) -> io::Result<()> {
-    serve_primary_with_reconnect(listener, replica_peer, dbfile, wal, ReconnectPolicy::default())
-        .await
+    serve_primary_with_reconnect(
+        listener,
+        replica_peer,
+        dbfile,
+        wal,
+        ReconnectPolicy::default(),
+    )
+    .await
 }
 
 /// Like [`serve_primary`], with an explicit [`ReconnectPolicy`] (harness / tests).
@@ -112,8 +119,8 @@ pub async fn serve_primary_with_reconnect(
     .map_err(|err| io::Error::new(io::ErrorKind::Other, err))??;
     let registry = Arc::new(PeerProgressRegistry::new(sink.backlog()));
     registry.register_peer(sink.acked_offset_handle());
-    let mut primary = build_primary_kernel(dbfile, wal, Box::new(sink))?
-        .with_replication_progress(registry);
+    let mut primary =
+        build_primary_kernel(dbfile, wal, Box::new(sink))?.with_replication_progress(registry);
     if decision == SyncDecision::Full {
         primary.bootstrap_replica().map_err(|_| {
             io::Error::new(io::ErrorKind::Other, "ERR replication bootstrap failed")
@@ -121,6 +128,52 @@ pub async fn serve_primary_with_reconnect(
     }
     let kernel = Arc::new(Mutex::new(primary));
     janus_transport::accept_loop(listener, kernel).await
+}
+
+/// Bind a primary RESP listener with configured slot ownership and endpoints.
+pub async fn listen_primary_with_cluster_config(
+    bind: &str,
+    replica_peer: &str,
+    dbfile: Option<PathBuf>,
+    wal: Option<PathBuf>,
+    owned_slots: SlotOwnership,
+    slot_map: Option<SlotEndpointMap>,
+) -> io::Result<()> {
+    let listener = TcpListener::bind(bind).await?;
+    serve_primary_with_cluster_config(listener, replica_peer, dbfile, wal, owned_slots, slot_map)
+        .await
+}
+
+/// Serve primary RESP with runtime slot ownership and client endpoint settings.
+pub async fn serve_primary_with_cluster_config(
+    listener: TcpListener,
+    replica_peer: &str,
+    dbfile: Option<PathBuf>,
+    wal: Option<PathBuf>,
+    owned_slots: SlotOwnership,
+    slot_map: Option<SlotEndpointMap>,
+) -> io::Result<()> {
+    let peer = replica_peer.to_string();
+    let (sink, decision) = tokio::task::spawn_blocking(move || {
+        let backlog = Arc::new(Mutex::new(ReplicationBacklog::default()));
+        ReconnectingTcpReplicationSink::connect(peer, backlog, ReconnectPolicy::default())
+    })
+    .await
+    .map_err(|err| io::Error::new(io::ErrorKind::Other, err))??;
+    let registry = Arc::new(PeerProgressRegistry::new(sink.backlog()));
+    registry.register_peer(sink.acked_offset_handle());
+    let mut primary =
+        build_primary_kernel(dbfile, wal, Box::new(sink))?.with_replication_progress(registry);
+    if !owned_slots.is_full() {
+        primary.set_owned_slots(owned_slots);
+    }
+    if decision == SyncDecision::Full {
+        primary.bootstrap_replica().map_err(|_| {
+            io::Error::new(io::ErrorKind::Other, "ERR replication bootstrap failed")
+        })?;
+    }
+    let kernel = Arc::new(Mutex::new(primary));
+    accept_resp_with_slot_map(listener, kernel, share_slot_map(slot_map)).await
 }
 
 /// Bind RESP and the replica channel; apply framed records on the replica Kernel.
@@ -133,6 +186,48 @@ pub async fn listen_replica(
     let resp_listener = TcpListener::bind(bind).await?;
     let replica_listener = TcpListener::bind(replica_bind).await?;
     serve_replica(resp_listener, replica_listener, dbfile, wal).await
+}
+
+/// Bind replica RESP and wire listeners with configured slot ownership and endpoints.
+pub async fn listen_replica_with_cluster_config(
+    bind: &str,
+    replica_bind: &str,
+    dbfile: Option<PathBuf>,
+    wal: Option<PathBuf>,
+    owned_slots: SlotOwnership,
+    slot_map: Option<SlotEndpointMap>,
+) -> io::Result<()> {
+    let resp_listener = TcpListener::bind(bind).await?;
+    let replica_listener = TcpListener::bind(replica_bind).await?;
+    serve_replica_with_cluster_config(
+        resp_listener,
+        replica_listener,
+        dbfile,
+        wal,
+        owned_slots,
+        slot_map,
+    )
+    .await
+}
+
+/// Serve replica RESP and wire listeners with runtime slot configuration.
+pub async fn serve_replica_with_cluster_config(
+    resp_listener: TcpListener,
+    replica_listener: TcpListener,
+    dbfile: Option<PathBuf>,
+    wal: Option<PathBuf>,
+    owned_slots: SlotOwnership,
+    slot_map: Option<SlotEndpointMap>,
+) -> io::Result<()> {
+    let (_handles, fut) = serve_replica_ha_with_cluster_config(
+        resp_listener,
+        replica_listener,
+        dbfile,
+        wal,
+        owned_slots,
+        slot_map,
+    )?;
+    fut.await
 }
 
 /// Serve RESP for clients and accept the dedicated replica wire on separate sockets.
@@ -213,6 +308,58 @@ pub fn serve_replica_ha(
     Ok((handles, fut))
 }
 
+/// Build a promotable replica with configured slot ownership and RESP endpoints.
+pub fn serve_replica_ha_with_cluster_config(
+    resp_listener: TcpListener,
+    replica_listener: TcpListener,
+    dbfile: Option<PathBuf>,
+    wal: Option<PathBuf>,
+    owned_slots: SlotOwnership,
+    slot_map: Option<SlotEndpointMap>,
+) -> io::Result<(
+    HaReplicaHandles,
+    impl std::future::Future<Output = io::Result<()>>,
+)> {
+    let mut kernel = build_kernel(dbfile, wal)?;
+    if !owned_slots.is_full() {
+        kernel.set_owned_slots(owned_slots);
+    }
+    kernel.set_accepts_writes(false);
+    let kernel = Arc::new(Mutex::new(kernel));
+    let apply_stream = Arc::new(AtomicBool::new(true));
+    let progress = Arc::new(ReplicaProgress::new());
+    let backlog = Arc::new(Mutex::new(ReplicationBacklog::default()));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handles = HaReplicaHandles {
+        kernel: Arc::clone(&kernel),
+        apply_stream: Arc::clone(&apply_stream),
+        stop_apply: stop_tx,
+        progress: Arc::clone(&progress),
+        backlog: Arc::clone(&backlog),
+    };
+    let map = share_slot_map(slot_map);
+    let fut = async move {
+        let resp = accept_resp_with_slot_map(resp_listener, Arc::clone(&kernel), map);
+        let replica = janus_replication::accept_loop_until(
+            replica_listener,
+            kernel,
+            apply_stream,
+            progress,
+            stop_rx,
+        );
+        tokio::pin!(resp);
+        tokio::pin!(replica);
+        tokio::select! {
+            result = &mut replica => {
+                result?;
+                resp.await
+            }
+            result = &mut resp => result,
+        }
+    };
+    Ok((handles, fut))
+}
+
 /// Promote a replica built with [`serve_replica_ha`]: stop stream apply, accept
 /// writes, bump replication epoch, publish endpoint on `authority`.
 pub fn promote_ha_replica(
@@ -247,6 +394,179 @@ pub async fn serve(
 ) -> io::Result<()> {
     let kernel = Arc::new(Mutex::new(build_kernel(dbfile, wal)?));
     janus_transport::accept_loop(listener, kernel).await
+}
+
+/// Accept RESP with configured slot ownership and optional client endpoints.
+///
+/// Slot ownership is applied to the shared Kernel before the listener accepts
+/// connections. The endpoint map is attached only to RESP protocol instances.
+pub async fn serve_with_cluster_config(
+    listener: TcpListener,
+    dbfile: Option<PathBuf>,
+    wal: Option<PathBuf>,
+    owned_slots: SlotOwnership,
+    slot_map: Option<SlotEndpointMap>,
+) -> io::Result<()> {
+    let kernel = build_cluster_kernel(dbfile, wal, owned_slots)?;
+    accept_resp_with_slot_map(listener, kernel, share_slot_map(slot_map)).await
+}
+
+/// Bind the RESP listener with configured slot ownership and client endpoints.
+pub async fn listen_with_cluster_config(
+    bind: &str,
+    dbfile: Option<PathBuf>,
+    wal: Option<PathBuf>,
+    owned_slots: SlotOwnership,
+    slot_map: Option<SlotEndpointMap>,
+) -> io::Result<()> {
+    let listener = TcpListener::bind(bind).await?;
+    eprintln!("janus: listening on {bind}");
+    serve_with_cluster_config(listener, dbfile, wal, owned_slots, slot_map).await
+}
+
+#[cfg(feature = "rest")]
+pub async fn serve_with_rest_cluster_config(
+    listener: TcpListener,
+    dbfile: Option<PathBuf>,
+    wal: Option<PathBuf>,
+    owned_slots: SlotOwnership,
+) -> io::Result<()> {
+    let kernel = build_cluster_kernel(dbfile, wal, owned_slots)?;
+    janus_rest::accept_loop(listener, kernel).await
+}
+
+#[cfg(feature = "rest")]
+pub async fn serve_with_resp_and_rest_cluster_config(
+    resp_listener: TcpListener,
+    rest_listener: TcpListener,
+    dbfile: Option<PathBuf>,
+    wal: Option<PathBuf>,
+    owned_slots: SlotOwnership,
+    slot_map: Option<SlotEndpointMap>,
+) -> io::Result<()> {
+    let kernel = build_cluster_kernel(dbfile, wal, owned_slots)?;
+    let map = share_slot_map(slot_map);
+    let resp = accept_resp_with_slot_map(resp_listener, Arc::clone(&kernel), map);
+    let rest = janus_rest::accept_loop(rest_listener, kernel);
+    tokio::try_join!(resp, rest)?;
+    Ok(())
+}
+
+#[cfg(feature = "capnp")]
+pub async fn serve_with_capnp_cluster_config(
+    listener: TcpListener,
+    dbfile: Option<PathBuf>,
+    wal: Option<PathBuf>,
+    owned_slots: SlotOwnership,
+) -> io::Result<()> {
+    let kernel = build_cluster_kernel(dbfile, wal, owned_slots)?;
+    LocalSet::new()
+        .run_until(janus_capnp_rpc::accept_loop(listener, kernel))
+        .await
+}
+
+#[cfg(feature = "capnp")]
+pub async fn serve_with_protocols_cluster_config(
+    resp_listener: TcpListener,
+    capnp_listener: TcpListener,
+    dbfile: Option<PathBuf>,
+    wal: Option<PathBuf>,
+    owned_slots: SlotOwnership,
+    slot_map: Option<SlotEndpointMap>,
+) -> io::Result<()> {
+    let kernel = build_cluster_kernel(dbfile, wal, owned_slots)?;
+    let map = share_slot_map(slot_map);
+    LocalSet::new()
+        .run_until(async move {
+            let resp = accept_resp_with_slot_map(resp_listener, Arc::clone(&kernel), map);
+            let capnp = janus_capnp_rpc::accept_loop(capnp_listener, kernel);
+            tokio::try_join!(resp, capnp)?;
+            Ok(())
+        })
+        .await
+}
+
+#[cfg(feature = "grpc")]
+pub async fn serve_with_grpc_cluster_config(
+    listener: TcpListener,
+    dbfile: Option<PathBuf>,
+    wal: Option<PathBuf>,
+    owned_slots: SlotOwnership,
+) -> io::Result<()> {
+    let kernel = build_cluster_kernel(dbfile, wal, owned_slots)?;
+    janus_grpc::rpc::accept_loop(listener, kernel).await
+}
+
+#[cfg(feature = "grpc")]
+pub async fn serve_with_resp_and_grpc_cluster_config(
+    resp_listener: TcpListener,
+    grpc_listener: TcpListener,
+    dbfile: Option<PathBuf>,
+    wal: Option<PathBuf>,
+    owned_slots: SlotOwnership,
+    slot_map: Option<SlotEndpointMap>,
+) -> io::Result<()> {
+    let kernel = build_cluster_kernel(dbfile, wal, owned_slots)?;
+    let map = share_slot_map(slot_map);
+    let resp = accept_resp_with_slot_map(resp_listener, Arc::clone(&kernel), map);
+    let grpc = janus_grpc::rpc::accept_loop(grpc_listener, kernel);
+    tokio::try_join!(resp, grpc)?;
+    Ok(())
+}
+
+#[cfg(all(feature = "capnp", feature = "grpc", feature = "rest"))]
+pub async fn serve_with_all_protocols_cluster_config(
+    resp_listener: TcpListener,
+    capnp_listener: TcpListener,
+    grpc_listener: TcpListener,
+    rest_listener: TcpListener,
+    dbfile: Option<PathBuf>,
+    wal: Option<PathBuf>,
+    owned_slots: SlotOwnership,
+    slot_map: Option<SlotEndpointMap>,
+) -> io::Result<()> {
+    let kernel = build_cluster_kernel(dbfile, wal, owned_slots)?;
+    let map = share_slot_map(slot_map);
+    LocalSet::new()
+        .run_until(async move {
+            let resp = accept_resp_with_slot_map(resp_listener, Arc::clone(&kernel), map);
+            let capnp = janus_capnp_rpc::accept_loop(capnp_listener, Arc::clone(&kernel));
+            let grpc = janus_grpc::rpc::accept_loop(grpc_listener, Arc::clone(&kernel));
+            let rest = janus_rest::accept_loop(rest_listener, kernel);
+            tokio::try_join!(resp, capnp, grpc, rest)?;
+            Ok(())
+        })
+        .await
+}
+
+fn build_cluster_kernel(
+    dbfile: Option<PathBuf>,
+    wal: Option<PathBuf>,
+    owned_slots: SlotOwnership,
+) -> io::Result<Arc<Mutex<Kernel>>> {
+    let mut kernel = build_kernel(dbfile, wal)?;
+    if !owned_slots.is_full() {
+        kernel.set_owned_slots(owned_slots);
+    }
+    Ok(Arc::new(Mutex::new(kernel)))
+}
+
+fn share_slot_map(map: Option<SlotEndpointMap>) -> Option<Arc<Mutex<SlotEndpointMap>>> {
+    map.map(|map| Arc::new(Mutex::new(map)))
+}
+
+fn accept_resp_with_slot_map(
+    listener: TcpListener,
+    kernel: Arc<Mutex<Kernel>>,
+    slot_map: Option<Arc<Mutex<SlotEndpointMap>>>,
+) -> impl std::future::Future<Output = io::Result<()>> + Send + 'static {
+    janus_transport::accept_loop_with_protocol(listener, kernel, move |kernel| {
+        let protocol = RespProtocol::shared(kernel, RespSerializer);
+        match &slot_map {
+            Some(map) => protocol.with_slot_map(Arc::clone(map)),
+            None => protocol,
+        }
+    })
 }
 
 /// Bind and accept forever with a caller-provided protocol factory.

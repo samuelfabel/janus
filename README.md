@@ -149,6 +149,8 @@ cargo run --release -- --role primary --bind 127.0.0.1:6381 --replica-peer 127.0
 
 `JANUS_PROTOCOL` selects the same modes through the environment. `JANUS_CAPNP_BIND`, `JANUS_GRPC_BIND`, and `JANUS_REST_BIND` configure listener addresses. `JANUS_ROLE`, `JANUS_REPLICA_BIND`, and `JANUS_REPLICA_PEER` configure the optional replica channel. Requesting a protocol without compiling its feature exits with an error. To build a Docker image with all optional protocol edges enabled, use `docker build --build-arg JANUS_FEATURES=capnp,grpc,rest -t janus:all .`.
 
+`--owned-slots` / `JANUS_OWNED_SLOTS` sets the locally served slot ranges. `--slot-map` / `JANUS_SLOT_MAP` advertises slot ranges to clients through RESP. Values use comma-separated slot ranges; the slot map uses `start-end=host:port`. CLI values take precedence over environment values. Omitting owned slots keeps the default full ownership. Slot map endpoints are client-visible addresses and are independent of the listener `--bind` address. Invalid ranges or endpoints fail startup before any listener binds. See [cluster client configuration](docs/cluster-client.md#runtime-configuration).
+
 Quick check with any RESP client (optional), for example:
 
 ```bash

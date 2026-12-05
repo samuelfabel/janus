@@ -49,6 +49,7 @@ janus-transport = { workspace = true }
 janus-replication = { workspace = true }
 janus-http3 = { workspace = true }
 janus-protocol = { workspace = true }
+janus-serializer = { workspace = true }
 janus-capnp-rpc = { workspace = true, optional = true, default-features = false }
 janus-grpc = { workspace = true, optional = true, default-features = false }
 janus-rest = { workspace = true, optional = true }

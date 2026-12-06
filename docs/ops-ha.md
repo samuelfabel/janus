@@ -17,6 +17,29 @@ protocol, or cluster bus gossip between data nodes.
 The Kernel stays membership-blind: write acceptance is a composition flag
 (`accepts_writes`). Replica-wire apply bypasses that flag so catch-up still works.
 
+## Compose deployment
+
+The default `compose.yaml` starts a single-node server. `compose.ha.yaml` is an
+opt-in deployment with one primary and one read-only replica:
+
+```bash
+docker compose -f compose.ha.yaml up --build -d
+python3 scripts/smoke-compose-ha.py
+docker compose -f compose.ha.yaml down
+```
+
+The primary RESP endpoint is published on host port `6380`; the replica RESP
+read path is published on `6382`. The primary connects to `replica:6381` on the
+Compose network, where the replica wire listens. The wire port is not published
+to the host. `JANUS_HA_PRIMARY_PORT` and `JANUS_HA_REPLICA_PORT` override the
+published RESP ports.
+
+The smoke script writes one value to the primary and polls the replica until
+that value is readable. Replication is asynchronous, so the read may take a
+short time to appear. The replica rejects client writes. Compose does not
+perform promotion or automatic failover; use the existing operator or
+supervisor flow described above.
+
 ## Config authority
 
 The authority lives **outside** the Kernel. It publishes the current primary

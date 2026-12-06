@@ -194,6 +194,16 @@ Compose:
 docker compose up --build
 ```
 
+Single-node Compose remains the default. To run a primary and a read-only replica, use the opt-in HA file:
+
+```bash
+docker compose -f compose.ha.yaml up --build -d
+python3 scripts/smoke-compose-ha.py
+docker compose -f compose.ha.yaml down
+```
+
+The primary RESP listener is published on port `6380`; the replica RESP read path is published on `6382`. The replica wire stays on the Compose network at `replica:6381`. The smoke script writes to the primary and waits until the value is readable from the replica. To change the host ports, set `JANUS_HA_PRIMARY_PORT` and `JANUS_HA_REPLICA_PORT`. Compose does not promote a replica automatically; failover remains an operator or supervisor action described in [single-shard HA operations](docs/ops-ha.md).
+
 ## Website
 
 Public landing page (English): source in [`site/`](site/), published via GitHub Pages.

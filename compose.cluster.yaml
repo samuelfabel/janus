@@ -1,0 +1,25 @@
+x-janus-image: &janus-image
+  build:
+    context: .
+    args:
+      JANUS_FEATURES: ${JANUS_FEATURES:-}
+  image: janus:cluster
+services:
+  shard-a:
+    <<: *janus-image
+    environment:
+      JANUS_BIND: "0.0.0.0:6380"
+      JANUS_OWNED_SLOTS: "0-8191"
+      JANUS_SLOT_MAP: "0-8191=127.0.0.1:${JANUS_CLUSTER_SHARD_A_PORT:-16380},8192-16383=127.0.0.1:${JANUS_CLUSTER_SHARD_B_PORT:-16381}"
+    ports:
+      - "${JANUS_CLUSTER_SHARD_A_PORT:-16380}:6380"
+    restart: unless-stopped
+  shard-b:
+    <<: *janus-image
+    environment:
+      JANUS_BIND: "0.0.0.0:6380"
+      JANUS_OWNED_SLOTS: "8192-16383"
+      JANUS_SLOT_MAP: "0-8191=127.0.0.1:${JANUS_CLUSTER_SHARD_A_PORT:-16380},8192-16383=127.0.0.1:${JANUS_CLUSTER_SHARD_B_PORT:-16381}"
+    ports:
+      - "${JANUS_CLUSTER_SHARD_B_PORT:-16381}:6380"
+    restart: unless-stopped

@@ -73,6 +73,24 @@ jobs:
           docker logs janus-ci-rpc
           exit 1
 
+      - name: Docker Compose HA smoke test
+        run: |
+          test "$(docker compose -f compose.yaml config --services)" = "janus"
+          export JANUS_HA_PRIMARY_PORT=16380
+          export JANUS_HA_REPLICA_PORT=16382
+          compose=(docker compose --project-name janus-ha-ci -f compose.ha.yaml)
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              "${compose[@]}" logs --no-color || true
+            fi
+            "${compose[@]}" down --remove-orphans >/dev/null 2>&1 || true
+            return "$status"
+          }
+          trap cleanup EXIT
+          "${compose[@]}" up --build -d
+          python3 scripts/smoke-compose-ha.py --primary-port 16380 --replica-port 16382
+
   no-tool-coauthor:
     runs-on: ubuntu-latest
     steps:

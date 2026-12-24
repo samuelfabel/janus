@@ -225,6 +225,20 @@ JANUS_ENDPOINT=127.0.0.1:6380 cargo run --release --bin janus-explorer
 
 At the prompt, use `get <key>`, `ttl <key>`, `info`, and `quit`. UTF-8 values print as text; other values print as lowercase hexadecimal with a `0x` prefix. The tool does not write data, list keys, or authenticate; a protected server's RESP error is shown and the prompt remains available.
 
+## Explorer CLI
+
+`janus-explorer` is a read-only RESP client for inspecting a known key and server information:
+
+```bash
+cargo run --release --bin janus-explorer
+# or select an endpoint explicitly
+cargo run --release --bin janus-explorer -- --endpoint 127.0.0.1:6380
+# or use the environment
+JANUS_ENDPOINT=127.0.0.1:6380 cargo run --release --bin janus-explorer
+```
+
+At the prompt, use `get <key>`, `ttl <key>`, `info`, and `quit`. UTF-8 values print as text; other values print as lowercase hexadecimal with a `0x` prefix. The tool does not write data, list keys, or authenticate; a protected server's RESP error is shown and the prompt remains available.
+
 Quick check with any RESP client (optional), for example:
 
 ```bash

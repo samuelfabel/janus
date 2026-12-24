@@ -114,6 +114,20 @@ cargo run --release --features capnp -- --protocol both --bind 127.0.0.1:6380 --
 
 `JANUS_PROTOCOL=capnp` / `JANUS_PROTOCOL=both` select the same modes through the environment. `JANUS_CAPNP_BIND` configures the Cap'n Proto RPC address. Asking for either mode without compiling the feature exits with an error. To build a Docker image with Cap'n Proto enabled, use `docker build --build-arg JANUS_FEATURES=capnp -t janus:capnp .`.
 
+## Explorer CLI
+
+`janus-explorer` is a read-only RESP client for inspecting a known key and server information:
+
+```bash
+cargo run --release --bin janus-explorer
+# or select an endpoint explicitly
+cargo run --release --bin janus-explorer -- --endpoint 127.0.0.1:6380
+# or use the environment
+JANUS_ENDPOINT=127.0.0.1:6380 cargo run --release --bin janus-explorer
+```
+
+At the prompt, use `get <key>`, `ttl <key>`, `info`, and `quit`. UTF-8 values print as text; other values print as lowercase hexadecimal with a `0x` prefix. The tool does not write data, list keys, or authenticate; a protected server's RESP error is shown and the prompt remains available.
+
 Quick check with any RESP client (optional), for example:
 
 ```bash

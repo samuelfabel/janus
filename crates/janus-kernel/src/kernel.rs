@@ -9,14 +9,14 @@ use janus_storage::{
     engine::{KeyPageError, StorageEngine, Ttl, MAX_KEY_PAGE_COUNT},
     snapshot::{self, SnapshotEntry},
     store::SnapshotStore,
-    wal::{WalRecord, WalWriter, unix_now_secs},
+    wal::{unix_now_secs, WalRecord, WalWriter},
 };
 use janus_types::{Command, Response};
 
 use crate::replication::{
     wait_for_replicas, ReplicationProgress, ReplicationRecord, ReplicationSink,
 };
-use crate::slot::{SlotOwnership, slot};
+use crate::slot::{slot, SlotOwnership};
 
 const ERR_SAVE_FAILED: &str = "ERR save failed";
 const ERR_SAVE_DISABLED: &str = "ERR save disabled";
@@ -63,19 +63,13 @@ impl QueuedCommand {
                 key: key.to_vec(),
                 value: value.to_vec(),
             },
-            Command::Get { key } => QueuedCommand::Get {
-                key: key.to_vec(),
-            },
-            Command::Delete { key } => QueuedCommand::Delete {
-                key: key.to_vec(),
-            },
+            Command::Get { key } => QueuedCommand::Get { key: key.to_vec() },
+            Command::Delete { key } => QueuedCommand::Delete { key: key.to_vec() },
             Command::Expire { key, seconds } => QueuedCommand::Expire {
                 key: key.to_vec(),
                 seconds: *seconds,
             },
-            Command::Ttl { key } => QueuedCommand::Ttl {
-                key: key.to_vec(),
-            },
+            Command::Ttl { key } => QueuedCommand::Ttl { key: key.to_vec() },
             Command::Save => QueuedCommand::Save,
             Command::Info => QueuedCommand::Info,
             Command::Traces => QueuedCommand::Traces,
@@ -85,9 +79,8 @@ impl QueuedCommand {
             | Command::Auth { .. }
             | Command::Scan { .. } => {
                 unreachable!("transaction control, AUTH, and SCAN are not queued")
-            | Command::ClusterSlots
-            | Command::Asking
-            | Command::Wait { .. } => {
+            }
+            Command::ClusterSlots | Command::Asking | Command::Wait { .. } => {
                 unreachable!(
                     "transaction control, AUTH, CLUSTER SLOTS, ASKING, and WAIT are not queued"
                 )
@@ -118,6 +111,7 @@ fn command_key<'a>(command: &Command<'a>) -> Option<&'a [u8]> {
         | Command::Multi
         | Command::Exec
         | Command::Discard
+        | Command::Scan { .. }
         | Command::Info
         | Command::Traces
         | Command::Auth { .. }
@@ -439,10 +433,7 @@ impl Kernel {
     }
 
     /// Attach a replication progress view for [`Command::Wait`] (I4: no sockets).
-    pub fn with_replication_progress(
-        mut self,
-        progress: Arc<dyn ReplicationProgress>,
-    ) -> Self {
+    pub fn with_replication_progress(mut self, progress: Arc<dyn ReplicationProgress>) -> Self {
         self.progress = Some(progress);
         self
     }
@@ -454,10 +445,7 @@ impl Kernel {
 
     /// Current primary tip offset (`0` when no progress is injected).
     pub fn tip_offset(&self) -> u64 {
-        self.progress
-            .as_ref()
-            .map(|p| p.tip_offset())
-            .unwrap_or(0)
+        self.progress.as_ref().map(|p| p.tip_offset()).unwrap_or(0)
     }
 
     /// Whether this Kernel is inside a MULTI transaction.
@@ -671,7 +659,7 @@ impl Kernel {
                 Response::Error(ERR_AUTH_IN_MULTI.to_string())
             }
             // SCAN is an immediate read and must leave the transaction queue untouched.
-            Command::Scan { .. } => self.execute_immediate(command),
+            Command::Scan { .. } => self.execute_immediate(command, asking),
             Command::Wait { .. } if self.in_multi => {
                 self.total_commands = self.total_commands.saturating_add(1);
                 self.record_span("WAIT");
@@ -695,12 +683,18 @@ impl Kernel {
                 },
                 asking,
             ),
-            QueuedCommand::Get { key } => {
-                self.execute_immediate(&Command::Get { key: key.as_slice() }, asking)
-            }
-            QueuedCommand::Delete { key } => {
-                self.execute_immediate(&Command::Delete { key: key.as_slice() }, asking)
-            }
+            QueuedCommand::Get { key } => self.execute_immediate(
+                &Command::Get {
+                    key: key.as_slice(),
+                },
+                asking,
+            ),
+            QueuedCommand::Delete { key } => self.execute_immediate(
+                &Command::Delete {
+                    key: key.as_slice(),
+                },
+                asking,
+            ),
             QueuedCommand::Expire { key, seconds } => self.execute_immediate(
                 &Command::Expire {
                     key: key.as_slice(),
@@ -708,9 +702,12 @@ impl Kernel {
                 },
                 asking,
             ),
-            QueuedCommand::Ttl { key } => {
-                self.execute_immediate(&Command::Ttl { key: key.as_slice() }, asking)
-            }
+            QueuedCommand::Ttl { key } => self.execute_immediate(
+                &Command::Ttl {
+                    key: key.as_slice(),
+                },
+                asking,
+            ),
             QueuedCommand::Save => self.execute_immediate(&Command::Save, asking),
             QueuedCommand::Info => self.execute_immediate(&Command::Info, asking),
             QueuedCommand::Traces => self.execute_immediate(&Command::Traces, asking),
@@ -760,14 +757,12 @@ impl Kernel {
             Command::Delete { key } => {
                 let deleted = self.storage.delete(key);
                 if deleted {
-                    if let Err(()) = self.append_wal(&WalRecord::Delete {
-                        key: key.to_vec(),
-                    }) {
+                    if let Err(()) = self.append_wal(&WalRecord::Delete { key: key.to_vec() }) {
                         return Response::Error(ERR_WAL_APPEND_FAILED.to_string());
                     }
-                    if let Err(()) = self.replicate(&ReplicationRecord::Delete {
-                        key: key.to_vec(),
-                    }) {
+                    if let Err(()) =
+                        self.replicate(&ReplicationRecord::Delete { key: key.to_vec() })
+                    {
                         return Response::Error(ERR_REPLICATION_FAILED.to_string());
                     }
                 }
@@ -827,9 +822,7 @@ impl Kernel {
             Command::Auth { password } => self.auth(password),
             // Discovery is composition-owned; Protocol answers CLUSTER SLOTS from
             // the slot map. Reaching the Kernel means no map was wired.
-            Command::ClusterSlots => {
-                Response::Error("ERR slot map not configured".to_string())
-            }
+            Command::ClusterSlots => Response::Error("ERR slot map not configured".to_string()),
             // ASKING is handled in execute_inner / at the RESP edge.
             Command::Asking => Response::Empty,
             Command::Wait {
@@ -944,9 +937,12 @@ pub fn apply_replication_record(kernel: &mut Kernel, record: &ReplicationRecord)
             },
             false,
         ),
-        ReplicationRecord::Delete { key } => {
-            kernel.execute_immediate(&Command::Delete { key: key.as_slice() }, false)
-        }
+        ReplicationRecord::Delete { key } => kernel.execute_immediate(
+            &Command::Delete {
+                key: key.as_slice(),
+            },
+            false,
+        ),
         ReplicationRecord::Expire { key, seconds } => kernel.execute_immediate(
             &Command::Expire {
                 key: key.as_slice(),
@@ -1007,8 +1003,8 @@ mod tests {
         engine::Ttl,
         memory::MemoryStorageEngine,
         snapshot::decode,
-        store::{FileSnapshotStore, SnapshotStore, boot_load},
-        wal::{WalWriter, boot_wal, replay as replay_wal},
+        store::{boot_load, FileSnapshotStore, SnapshotStore},
+        wal::{boot_wal, replay as replay_wal, WalWriter},
     };
 
     const KEY: &[u8] = b"key";
@@ -1191,7 +1187,10 @@ mod tests {
         );
         assert_eq!(
             kernel.execute(&Command::Exec),
-            Response::Array(vec![Response::Empty, Response::Value(Some(b"value".to_vec()))])
+            Response::Array(vec![
+                Response::Empty,
+                Response::Value(Some(b"value".to_vec()))
+            ])
         );
         assert_eq!(
             kernel.execute(&Command::Ttl { key: b"existing" }),
@@ -1353,8 +1352,7 @@ mod tests {
     fn save_to_tempfile_ok_and_decodable() {
         let path = temp_dbfile("ok.snap");
         let store = FileSnapshotStore::new(&path);
-        let mut kernel =
-            Kernel::with_store(MemoryStorageEngine::new(), Box::new(store.clone()));
+        let mut kernel = Kernel::with_store(MemoryStorageEngine::new(), Box::new(store.clone()));
         kernel.execute(&Command::Set {
             key: KEY,
             value: VALUE,
@@ -1391,8 +1389,7 @@ mod tests {
     fn set_save_load_into_new_engine_get_hit() {
         let path = temp_dbfile("roundtrip.snap");
         let store = FileSnapshotStore::new(&path);
-        let mut kernel =
-            Kernel::with_store(MemoryStorageEngine::new(), Box::new(store.clone()));
+        let mut kernel = Kernel::with_store(MemoryStorageEngine::new(), Box::new(store.clone()));
         kernel.execute(&Command::Set {
             key: KEY,
             value: VALUE,
@@ -1602,10 +1599,7 @@ mod tests {
             writer_after_set.wait();
             writer_after_delete.wait();
             let mut g = lock_kernel(&writer_kernel);
-            assert_eq!(
-                g.execute(&Command::Get { key: KEY }),
-                Response::Value(None)
-            );
+            assert_eq!(g.execute(&Command::Get { key: KEY }), Response::Value(None));
         });
 
         let deleter_kernel = Arc::clone(&kernel);
@@ -1790,8 +1784,7 @@ mod tests {
 
     #[test]
     fn sink_failure_returns_error_without_rollback() {
-        let mut primary =
-            Kernel::with_replica(MemoryStorageEngine::new(), Box::new(FailingSink));
+        let mut primary = Kernel::with_replica(MemoryStorageEngine::new(), Box::new(FailingSink));
         assert_eq!(
             primary.execute(&Command::Set {
                 key: KEY,
@@ -1832,9 +1825,7 @@ mod tests {
         assert_eq!(
             apply_replication_record(
                 &mut replica,
-                &ReplicationRecord::Delete {
-                    key: KEY.to_vec(),
-                }
+                &ReplicationRecord::Delete { key: KEY.to_vec() }
             ),
             Response::Deleted(true)
         );
@@ -1846,8 +1837,10 @@ mod tests {
 
     #[test]
     fn bootstrap_snapshot_round_trip_and_invalid_refused() {
-        let mut primary =
-            Kernel::with_replica(MemoryStorageEngine::new(), Box::new(FakeReplicationSink::new()));
+        let mut primary = Kernel::with_replica(
+            MemoryStorageEngine::new(),
+            Box::new(FakeReplicationSink::new()),
+        );
         assert_eq!(
             primary.execute(&Command::Set {
                 key: KEY,
@@ -1978,7 +1971,10 @@ mod tests {
             text.contains("total_commands:4"),
             "unexpected total in {text}"
         );
-        assert!(text.contains("keyspace_hits:1"), "unexpected hits in {text}");
+        assert!(
+            text.contains("keyspace_hits:1"),
+            "unexpected hits in {text}"
+        );
         assert!(
             text.contains("keyspace_misses:1"),
             "unexpected misses in {text}"
@@ -2034,7 +2030,10 @@ mod tests {
             panic!("expected Value payload, got {traces:?}");
         };
         let text = String::from_utf8(payload).expect("utf8");
-        assert!(text.starts_with("# Traces\n"), "missing section header in {text}");
+        assert!(
+            text.starts_with("# Traces\n"),
+            "missing section header in {text}"
+        );
         assert!(text.contains("1 SET\n"), "missing SET span in {text}");
         assert!(text.contains("2 GET\n"), "missing GET span in {text}");
         assert!(text.contains("3 TRACES\n"), "missing TRACES span in {text}");
@@ -2063,8 +2062,7 @@ mod tests {
         let text = String::from_utf8(payload).expect("utf8");
         // MULTI, EXEC, applied SET, TRACES — no extra SET between MULTI and EXEC
         assert_eq!(
-            text,
-            "# Traces\n1 MULTI\n2 EXEC\n3 SET\n4 TRACES\n",
+            text, "# Traces\n1 MULTI\n2 EXEC\n3 SET\n4 TRACES\n",
             "unexpected spans in {text}"
         );
     }
@@ -2087,8 +2085,14 @@ mod tests {
         let text = String::from_utf8(payload).expect("utf8");
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "# Traces");
-        assert!(!lines.iter().any(|l| *l == "1 SET"), "oldest dropped: {text}");
-        assert!(!lines.iter().any(|l| *l == "2 SET"), "id 2 dropped by TRACES: {text}");
+        assert!(
+            !lines.iter().any(|l| *l == "1 SET"),
+            "oldest dropped: {text}"
+        );
+        assert!(
+            !lines.iter().any(|l| *l == "2 SET"),
+            "id 2 dropped by TRACES: {text}"
+        );
         assert!(lines.iter().any(|l| *l == "3 SET"), "expected id 3: {text}");
         assert!(
             lines

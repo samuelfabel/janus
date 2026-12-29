@@ -1182,7 +1182,9 @@ mod tests {
             count: 10,
         }));
         assert_eq!(
-            kernel.execute(&Command::Get { key: b"{scan}existing" }),
+            kernel.execute(&Command::Get {
+                key: b"{scan}existing"
+            }),
             Response::Queued
         );
         assert_eq!(
@@ -1193,7 +1195,9 @@ mod tests {
             ])
         );
         assert_eq!(
-            kernel.execute(&Command::Ttl { key: b"{scan}existing" }),
+            kernel.execute(&Command::Ttl {
+                key: b"{scan}existing"
+            }),
             Response::Integer(60)
         );
     }

@@ -8,7 +8,9 @@ pub mod wal;
 
 pub use btree::BTreeStorageEngine;
 pub use clock::{Clock, FakeClock, SystemClock};
-pub use engine::{StorageEngine, Ttl};
+pub use engine::{
+    DEFAULT_KEY_PAGE_COUNT, KeyPage, KeyPageError, MAX_KEY_PAGE_COUNT, StorageEngine, Ttl,
+};
 pub use memory::MemoryStorageEngine;
 pub use snapshot::{SnapshotEntry, SnapshotError, decode, encode};
 pub use store::{BootError, FileSnapshotStore, SnapshotStore, boot_load};

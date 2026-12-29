@@ -10,7 +10,7 @@ use std::{
 
 use crate::{
     clock::{Clock, SystemClock},
-    engine::{StorageEngine, Ttl},
+    engine::{KeyPage, KeyPageError, StorageEngine, Ttl, MAX_KEY_PAGE_COUNT},
     snapshot::SnapshotEntry,
 };
 
@@ -71,6 +71,47 @@ impl Default for BTreeStorageEngine<SystemClock> {
 }
 
 impl<C: Clock> StorageEngine for BTreeStorageEngine<C> {
+    fn keys_page(&mut self, offset: u64, count: usize) -> Result<KeyPage, KeyPageError> {
+        if !(1..=MAX_KEY_PAGE_COUNT).contains(&count) {
+            return Err(KeyPageError { count });
+        }
+
+        let now = self.clock.now();
+        let expired: Vec<Vec<u8>> = self
+            .map
+            .iter()
+            .filter_map(|(key, entry)| match entry.deadline {
+                Some(deadline) if deadline <= now => Some(key.clone()),
+                _ => None,
+            })
+            .collect();
+        for key in expired {
+            self.map.remove(&key);
+        }
+
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        if start >= self.map.len() {
+            return Ok(KeyPage {
+                keys: Vec::new(),
+                next_offset: 0,
+            });
+        }
+        let end = start.saturating_add(count).min(self.map.len());
+        let keys = self
+            .map
+            .keys()
+            .skip(start)
+            .take(end - start)
+            .cloned()
+            .collect();
+        let next_offset = if end < self.map.len() {
+            u64::try_from(end).unwrap_or(0)
+        } else {
+            0
+        };
+        Ok(KeyPage { keys, next_offset })
+    }
+
     fn get(&mut self, key: &[u8]) -> Option<&[u8]> {
         self.purge_if_expired(key);
         self.map.get(key).map(|e| e.value.as_slice())

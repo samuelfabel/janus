@@ -4,6 +4,39 @@ use std::time::Instant;
 
 use super::snapshot::SnapshotEntry;
 
+/// A page of live keys in lexicographic byte order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyPage {
+    /// Keys in this page. Values are not read or copied.
+    pub keys: Vec<Vec<u8>>,
+    /// Offset for the next page, or `0` when this page reaches the end.
+    pub next_offset: u64,
+}
+
+/// Error returned when a key page request has an unsupported count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyPageError {
+    /// The requested item count.
+    pub count: usize,
+}
+
+impl std::fmt::Display for KeyPageError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "key page count must be between 1 and 1000 (got {})",
+            self.count
+        )
+    }
+}
+
+impl std::error::Error for KeyPageError {}
+
+/// Default number of keys returned by a page request.
+pub const DEFAULT_KEY_PAGE_COUNT: usize = 10;
+/// Largest number of keys returned by a page request.
+pub const MAX_KEY_PAGE_COUNT: usize = 1000;
+
 /// Result of querying remaining time-to-live for a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ttl {
@@ -19,6 +52,13 @@ pub enum Ttl {
 ///
 /// Keys and values are opaque byte sequences (including empty).
 pub trait StorageEngine: Send {
+    /// Returns a lexicographically ordered page of live keys without reading values.
+    ///
+    /// `offset` is a numeric zero-based offset. `count` must be in `1..=1000`.
+    /// The next offset is zero when the returned page reaches the current end of
+    /// the key set. Pages do not provide a snapshot across intervening mutations.
+    fn keys_page(&mut self, offset: u64, count: usize) -> Result<KeyPage, KeyPageError>;
+
     /// Returns the value for `key`, if present and not expired.
     ///
     /// Expired keys are removed (lazy expire). The borrowed slice remains valid

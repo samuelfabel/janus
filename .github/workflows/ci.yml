@@ -13,8 +13,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
-      - name: Install Cap'n Proto compiler
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends capnproto
+      - name: Install protocol compilers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends capnproto protobuf-compiler
       - name: Cargo test
         run: cargo test --workspace --all-features
       - name: Cargo check
@@ -55,20 +55,56 @@ jobs:
                   time.sleep(0.5)
           PY
 
-      - name: Docker Cap'n Proto dual-listener smoke test
+      - name: Docker optional protocol listener smoke test
         run: |
-          docker build --build-arg JANUS_FEATURES=capnp -t janus:capnp .
-          docker run --rm -d --name janus-ci-capnp -e JANUS_PROTOCOL=both -p 16380:6380 -p 16381:6381 janus:capnp
-          cleanup() { docker stop janus-ci-capnp >/dev/null 2>&1 || true; }
+          docker build --build-arg JANUS_FEATURES=capnp,grpc,rest -t janus:all .
+          docker run --rm -d --name janus-ci-rpc -e JANUS_PROTOCOL=all -p 16380:6380 -p 16381:6381 -p 16382:6382 -p 16383:6383 janus:all
+          cleanup() { docker stop janus-ci-rpc >/dev/null 2>&1 || true; }
           trap cleanup EXIT
           for attempt in $(seq 1 30); do
-            if docker logs janus-ci-capnp 2>&1 | grep -q "Cap'n Proto RPC listening on 0.0.0.0:6381"; then
+            logs=$(docker logs janus-ci-rpc 2>&1)
+            if printf '%s\n' "$logs" | grep -q "Cap'n Proto RPC listening on 0.0.0.0:6381" \
+              && printf '%s\n' "$logs" | grep -q "gRPC listening on 0.0.0.0:6382" \
+              && printf '%s\n' "$logs" | grep -q "REST listening on 0.0.0.0:6383"; then
               exit 0
             fi
             sleep 1
           done
-          docker logs janus-ci-capnp
+          docker logs janus-ci-rpc
           exit 1
+
+      - name: Docker Compose HA smoke test
+        run: |
+          test "$(docker compose -f compose.yaml config --services)" = "janus"
+          export JANUS_HA_PRIMARY_PORT=16380
+          export JANUS_HA_REPLICA_PORT=16382
+          compose=(docker compose --project-name janus-ha-ci -f compose.ha.yaml)
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              "${compose[@]}" logs --no-color || true
+            fi
+            "${compose[@]}" down --remove-orphans >/dev/null 2>&1 || true
+            return "$status"
+          }
+          trap cleanup EXIT
+          "${compose[@]}" up --build -d
+          python3 scripts/smoke-compose-ha.py --primary-port 16380 --replica-port 16382
+      - name: Docker Compose multi-shard smoke test
+        run: |
+          export JANUS_CLUSTER_SHARD_A_PORT=16380
+          export JANUS_CLUSTER_SHARD_B_PORT=16381
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              docker compose --project-name janus-cluster-ci -f compose.cluster.yaml logs --no-color || true
+            fi
+            docker compose --project-name janus-cluster-ci -f compose.cluster.yaml down --remove-orphans >/dev/null 2>&1 || true
+            return "$status"
+          }
+          trap cleanup EXIT
+          docker compose --project-name janus-cluster-ci -f compose.cluster.yaml up --build -d
+          python3 scripts/smoke-compose-cluster.py --shard-a-port 16380 --shard-b-port 16381
 
   no-tool-coauthor:
     runs-on: ubuntu-latest

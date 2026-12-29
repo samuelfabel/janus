@@ -10,21 +10,24 @@ Janus explores protocols, storage engines, and cache building blocks behind a sm
 ## Overview
 
 - Layered design: transport, protocol, serializer, kernel, storage
-- First milestone targets TCP + RESP + in-memory key/value (`SET` / `GET` / `DELETE` / `EXPIRE` / `TTL` / `SAVE` / `MULTI` / `EXEC` / `DISCARD` / `INFO` / `TRACES` / `AUTH`)
+- First milestone targets TCP + RESP + in-memory key/value (`SET` / `GET` / `DELETE` / `EXPIRE` / `TTL` / `SAVE` / `MULTI` / `EXEC` / `DISCARD` / `INFO` / `TRACES` / `AUTH` / `WAIT`)
 - Modular storage: `StorageEngine` trait + `Box<dyn StorageEngine>` in the Kernel (dependency inversion)
-- Default plugin: `MemoryStorageEngine` (`HashMap`); pedagogical second plugin: `BTreeStorageEngine` (`BTreeMap`)
+- Default plugin: `MemoryStorageEngine` (`HashMap`); alternative: `BTreeStorageEngine` (`BTreeMap`)
 - Optional snapshot persistence via `--dbfile` / `JANUS_DBFILE`
 - Optional append-only WAL via `--wal` / `JANUS_WAL` (mutually exclusive with `--dbfile`)
 - Concurrent TCP clients share one in-memory store (`Arc<Mutex<Kernel>>`) over Tokio async TCP
 - Library callers can provide a per-connection protocol factory with `listen_with_protocol` or `serve_with_protocol`; the command-line server remains TCP + RESP
-- An experimental, library-only HTTP/3 edge is available through `janus-http3` and `serve_with_http3`; it uses caller-supplied TLS certificates and leaves the CLI on TCP + RESP
+- An experimental, library-only HTTP/3 edge is available through `janus-http3` and `serve_with_http3`; it uses caller-supplied TLS certificates and does not add an HTTP/3 CLI mode
 - Optional Cap'n Proto RPC edge (`janus-capnp-rpc`) exposes the same command/response domain over a dedicated TCP listener; enable it with Cargo `--features capnp`, then select Cap'n Proto alone or alongside RESP while both listeners share one Kernel
-- Phase 10 experiment: in-process **primary → replica** via `ReplicationSink` + `apply_replication_record` (no Raft / cluster)
-- Pedagogical **transactions**: Redis-style `MULTI` / `EXEC` / `DISCARD` (command queue + commit/abort; no WATCH / ACID claims)
-- Pedagogical **metrics**: Kernel counters inspected via `INFO` (not Prometheus / OpenTelemetry)
-- Pedagogical **tracing**: Kernel span ring buffer inspected via `TRACES` (not OTLP / W3C Trace Context)
-- Pedagogical **authentication**: optional `requirepass` + `AUTH <password>` with a per-connection `NOAUTH` gate (no ACL / users / TLS)
-- Pedagogical **authorization**: `Full` / `ReadOnly` roles chosen by the password used in `AUTH`, with a per-connection `NOPERM` gate for writes (no ACL / users / TLS)
+- Optional gRPC edge (`janus-grpc`) exposes the same command/response domain over a dedicated TCP listener; enable it with Cargo `--features grpc`, then select gRPC alone or alongside RESP while both listeners share one Kernel
+- Optional REST API (`janus-rest`) maps the command surface to HTTP routes on a dedicated TCP listener; enable it with Cargo `--features rest`, then select REST alone or alongside RESP
+- Optional TCP **primary → replica** wire (`janus-replication`) with `--role primary|replica`, plus in-process single-shard HA helpers (health probe, promote, config authority) — no Raft / Sentinel / cluster gossip
+- Redis Cluster **client subset** at the RESP edge: composition-owned slot→endpoint map, `-MOVED` / `-ASK` redirects, `ASKING`, directed slot migration, `CLUSTER SLOTS`, stable cross-slot errors (no gossip / proxy) — see [docs/cluster-client.md](docs/cluster-client.md)
+- **Transactions**: Redis-style `MULTI` / `EXEC` / `DISCARD` (command queue + commit/abort; no WATCH / ACID guarantees)
+- **Metrics**: Kernel counters exposed through `INFO`
+- **Tracing**: Kernel span ring buffer exposed through `TRACES`
+- **Authentication**: optional `requirepass` + `AUTH <password>` with a per-connection `NOAUTH` gate
+- **Authorization**: `Full` / `ReadOnly` roles selected by the password used in `AUTH`, with a per-connection `NOPERM` gate for writes
 
 This project does **not**:
 
@@ -38,23 +41,27 @@ This project does **not**:
 
 ## Status
 
-TCP listen with RESP `SET` / `GET` / `DEL` / `EXPIRE` / `TTL` / `SAVE` / `MULTI` / `EXEC` / `DISCARD` / `INFO` / `TRACES` / `AUTH` over a pluggable in-memory store (lazy key expiry, optional snapshot file or WAL). Networking uses **Tokio** (`#[tokio::main]`, task per connection); all connections share one Kernel under a `Mutex`. The composition root injects storage via `build_storage()` — **Memory** by default; `BTreeStorageEngine` proves the plugin seam in tests. Default bind `0.0.0.0:6380`.
+TCP listen with RESP `SET` / `GET` / `DEL` / `EXPIRE` / `TTL` / `SAVE` / `MULTI` / `EXEC` / `DISCARD` / `INFO` / `TRACES` / `AUTH` / `WAIT` over a pluggable in-memory store (lazy key expiry, optional snapshot file or WAL). Networking uses **Tokio** (`#[tokio::main]`, task per connection); all connections share one Kernel under a `Mutex`. The composition root injects storage via `build_storage()` — **Memory** by default; `BTreeStorageEngine` proves the plugin seam in tests. Default bind `0.0.0.0:6380`.
 
-**Replication (Phase 10, pedagogical):** `cargo run` remains a **single-node** Memory primary. An optional `ReplicationSink` on the Kernel notifies after successful Set / Delete / Expire; a second in-process Kernel can apply those records (`apply_replication_record`). Covered by the harness under `crates/janus-kernel/src/replication/harness.rs` — not a production cluster, Raft, failover, or sharding.
+**Replication:** default `cargo run` stays **single-node** (no replica channel). With `--role primary --replica-peer <ADDR>` the primary connects to the replica wire, negotiates Hello/Sync, and either **partial-syncs** from a limited backlog (default 1024 records) or sends a **full-sync domain snapshot** (`export_snapshot` / `JANUSNAP` — not the operator’s local `SAVE` / `--dbfile` path), then streams Set / Delete / Expire records. After channel loss the **primary redials** (replica only accepts); partial sync is the ops default when the backlog still covers the offset. With `--role replica --replica-bind <ADDR>` a separate listener accepts that wire, imports the snapshot into empty storage, and applies catch-up records via `apply_replication_record`; `--bind` remains the RESP client listener and **rejects client writes** until promotion. During the snapshot handoff the primary holds exclusive Kernel access (writes pause for that critical section). Single-shard HA uses an external config authority plus a supervisor that detects a dead primary (TCP health timeout), promotes a replica (`REPLICAOF NO ONE` conceptually), and publishes the new endpoint — see [docs/ops-ha.md](docs/ops-ha.md). Async replication implies a loss window on failover. Stream identity uses `(replication_epoch, offset)` with a limited primary backlog; client `WAIT numreplicas timeout_ms` is an opt-in semi-sync knob (not CP) — see [docs/ops-ha.md](docs/ops-ha.md).
 
-**Transactions (pedagogical):** `MULTI` queues subsequent commands; `EXEC` applies them in order and returns a RESP array of results; `DISCARD` aborts without applying. Covered by the Tokio TCP e2e harness — not WATCH, nested MULTI, or distributed transactions.
+**Cluster client subset:** keys hash to Redis Cluster slots (CRC16 / 16384 + hash tags). Composition may restrict Kernel slot ownership and inject a `SlotEndpointMap` on the RESP protocol so remote keys return `-MOVED <slot> <host:port>` and clients can discover topology via `CLUSTER SLOTS`. During control-plane resharding, MIGRATING / IMPORTING domain states drive `-ASK` / `ASKING` at the edge (filtered slot export for key transfer). Cross-slot `MULTI`/`EXEC` returns a stable `-CROSSSLOT …` error. Default single-node owns every slot. Gossip / transparent proxy remain out of scope — see [docs/cluster-client.md](docs/cluster-client.md).
 
-**Metrics (pedagogical):** the Kernel tracks `total_commands`, `keyspace_hits`, and `keyspace_misses`. `INFO` returns a `# Stats` text bulk string with those counters. Covered by the Tokio TCP e2e harness — not Prometheus, OpenTelemetry, histograms, or tracing.
+**Transactions:** `MULTI` queues subsequent commands; `EXEC` applies them in order and returns a RESP array of results; `DISCARD` aborts without applying. WATCH, nested MULTI, and distributed transactions are not supported.
 
-**Tracing (pedagogical):** the Kernel keeps a fixed-capacity ring buffer of command spans (`id` + command name). `TRACES` returns a `# Traces` text bulk string with the recent sequence. Covered by the Tokio TCP e2e harness — not OpenTelemetry, OTLP, or W3C Trace Context.
+**Metrics:** the Kernel tracks `total_commands`, `keyspace_hits`, and `keyspace_misses`. `INFO` returns a `# Stats` text bulk string with those counters. Prometheus, OpenTelemetry, and histograms are not supported.
 
-**Authentication (pedagogical):** the Kernel accepts an optional `requirepass` (`Kernel::with_requirepass`). When set, each TCP/RESP connection starts unauthenticated and every command except `AUTH <password>` returns `-NOAUTH Authentication required.`; a matching `AUTH` returns `+OK` and unlocks that connection only, a wrong one returns `-ERR invalid password`. Without a requirepass the server stays open and `AUTH` returns `-ERR AUTH called without any password configured`. `AUTH` inside `MULTI` is rejected, never queued. The default `cargo run` server has **no** password; requirepass is set in the composition root and is covered by the Tokio TCP e2e harness — not ACL, multiple users, `AUTH username password`, or TLS on the default TCP/RESP listener.
+**Tracing:** the Kernel keeps a fixed-capacity ring buffer of command spans (`id` + command name). `TRACES` returns a `# Traces` text bulk string with the recent sequence. OpenTelemetry, OTLP, and W3C Trace Context are not supported.
 
-**Authorization (pedagogical):** next to `requirepass` (role `Full`), the Kernel accepts an optional read-only password (`Kernel::with_readonly_pass`, role `ReadOnly`). The password used in the last successful `AUTH` sets the role of that connection; a failed `AUTH` keeps the current role. A `ReadOnly` connection can run reads (`GET`, `TTL`, `INFO`, `TRACES`) and transaction control, but write commands (`SET`, `DEL`, `EXPIRE`, `SAVE`) return `-NOPERM this connection is read-only` without reaching the Kernel: inside `MULTI` they are not queued, and they are not counted in `INFO` or recorded in `TRACES`. With only a read-only password configured, every authenticated connection is `ReadOnly`. Roles are per connection and covered by the Tokio TCP e2e harness; the default `cargo run` server has **no** passwords — not ACLs, named users, Redis command categories, or TLS.
+**Authentication:** the Kernel accepts an optional `requirepass` (`Kernel::with_requirepass`). When set, each TCP/RESP connection starts unauthenticated and commands other than `AUTH <password>` return `-NOAUTH Authentication required.` A valid password unlocks that connection; an invalid password returns `-ERR invalid password`. Without a configured password, the server remains open and `AUTH` returns `-ERR AUTH called without any password configured`. `AUTH` inside `MULTI` is rejected. The default `cargo run` server has no password. ACLs, multiple users, `AUTH username password`, and TLS on the default TCP/RESP listener are not supported.
+
+**Authorization:** alongside `requirepass` (role `Full`), the Kernel accepts an optional read-only password (`Kernel::with_readonly_pass`, role `ReadOnly`). The last successful `AUTH` sets the connection role; a failed `AUTH` leaves it unchanged. `ReadOnly` connections can run reads (`GET`, `TTL`, `INFO`, `TRACES`, `WAIT`) and transaction control. Write commands (`SET`, `DEL`, `EXPIRE`, `SAVE`) return `-NOPERM this connection is read-only`; inside `MULTI`, they are neither queued nor counted in `INFO` or `TRACES`. If only a read-only password is configured, all authenticated connections use the `ReadOnly` role. The default `cargo run` server has no passwords. Named users, command categories, and TLS are not supported.
+
+**WAIT:** after a write on a primary with replica peers, `WAIT <numreplicas> <timeout_ms>` returns how many replicas Ack'd that connection's last replicated offset (or the tip if the connection never wrote). Timeout `0` checks once. Without replicas the reply is `0`. Not allowed inside `MULTI`. This does not eliminate failover loss windows.
 
 ## Install / build
 
-Requirements: [Rust](https://www.rust-lang.org/tools/install) (stable, edition 2021). Tokio is pulled in via `Cargo.toml` for the async TCP edge. Enabling Cap'n Proto RPC also requires the Cap'n Proto schema compiler (`capnp`) during the build; the default RESP build does not.
+Requirements: [Rust](https://www.rust-lang.org/tools/install) (stable, edition 2021). Building with the `grpc` feature requires Rust 1.88 or newer and `protoc`; the optional Cap'n Proto RPC feature requires the `capnp` schema compiler. The default RESP build does not require either compiler.
 
 ```bash
 git clone https://github.com/samuelfabel/janus.git
@@ -71,15 +78,18 @@ Janus is a Cargo workspace with one crate per layer. Dependencies point downward
 | --- | --- | --- |
 | `janus-types` | `Command` / `Response` | — |
 | `janus-storage` | `StorageEngine`, Memory / BTree engines, snapshot, WAL | — |
-| `janus-kernel` | Kernel, roles, replication | `janus-types`, `janus-storage` |
+| `janus-kernel` | Kernel, roles, replication trait / records | `janus-types`, `janus-storage` |
 | `janus-serializer` | `Serializer` + RESP codec | `janus-types` |
 | `janus-protocol` | `Protocol` + RESP and HTTP protocol adapters | `janus-types`, `janus-serializer`, `janus-kernel`, `http` |
 | `janus-transport` | Tokio TCP accept loop + connection instance | `janus-protocol`, `janus-serializer`, `janus-kernel` |
+| `janus-replication` | Replica-wire framing (records + Snapshot + Hello/Sync/Ack), backlog offsets, TCP sink, accept/bootstrap loop, HA authority / health / promote | `janus-kernel`, Tokio |
 | `janus-http3` | Optional HTTP/3 server edge over Quinn | `janus-protocol`, `h3`, `h3-quinn`, `quinn`, `rustls`, Tokio |
 | `janus-capnp-rpc` | Optional Cap'n Proto RPC edge with one Janus capability per TCP connection | `janus-protocol`, `janus-kernel`, `capnp`, `capnp-rpc`, Tokio |
-| `janus` (root) | Composition root (`src/lib.rs`) + CLI binary (`src/main.rs`) | `janus-transport`, `janus-http3`, optional `janus-capnp-rpc`, `janus-protocol`, `janus-kernel`, `janus-storage` |
+| `janus-grpc` | Optional bidirectional gRPC session API using Protocol Buffers | `janus-protocol`, `janus-kernel`, `tonic`, `prost`, Tokio |
+| `janus-rest` | Optional HTTP/1.1 REST listener | `janus-protocol`, `janus-kernel`, Hyper, Tokio |
+| `janus` (root) | Composition root (`src/lib.rs`) + CLI binary (`src/main.rs`) | `janus-transport`, `janus-replication`, `janus-http3`, optional `janus-capnp-rpc` / `janus-grpc` / `janus-rest`, `janus-protocol`, `janus-kernel`, `janus-storage` |
 
-`janus-transport`, `janus-http3`, and the root package depend on Tokio. TCP end-to-end tests live in `tests/e2e.rs`; HTTP/3 loopback coverage lives in `crates/janus-http3/tests/`.
+`janus-transport`, `janus-replication`, `janus-http3`, `janus-rest`, and the root package depend on Tokio. TCP end-to-end tests live in `tests/e2e.rs` and `tests/replica_wire_e2e.rs`; HTTP/3 loopback coverage lives in `crates/janus-http3/tests/`.
 
 ### Storage key pages
 
@@ -99,6 +109,10 @@ assert_eq!(page.next_offset, 0);
 The HTTP/3 endpoint is experimental and opt-in for Rust library callers. `janus-http3::bind` configures a Quinn endpoint with ALPN `h3`, TLS 1.3, and 0-RTT disabled. Pass it with a bound TCP listener to `janus::serve_with_http3` to share one Kernel between RESP and HTTP/3. The supported HTTP routes are `GET`, `PUT`, and `DELETE /keys/{key}`; values are opaque bytes and request bodies are limited to 1 MiB. The command-line server, Docker image, and Compose configuration continue to expose TCP + RESP only.
 
 The optional Cap'n Proto edge uses the Rust `capnp-rpc` Level 1 two-party runtime. Its schema is in `crates/janus-capnp-rpc/schema/janus.capnp`; clients bootstrap a `Janus` capability and invoke `execute` with a supported command. Values and keys remain opaque bytes and all calls reach the same domain Kernel as RESP. The Cap'n Proto listener uses a separate TCP address (default `0.0.0.0:6381`) and does not add TLS.
+
+The optional gRPC edge exposes a bidirectional `Janus.Execute` stream defined in `crates/janus-grpc/proto/janus.proto`. Each stream is one command session, so `AUTH` state belongs to that session and every command uses the same Kernel as RESP. The gRPC listener uses a separate TCP address (default `0.0.0.0:6382`). TLS is not configured by the built-in listener.
+
+The optional REST API uses HTTP/1.1 on `0.0.0.0:6383` by default. It supports `GET`, `PUT`, and `DELETE /keys/{key}`, `GET` and `PUT /keys/{key}/ttl`, `POST /save`, `GET /info`, `GET /traces`, `POST /transactions` with `MULTI`, `EXEC`, or `DISCARD`, and `POST /auth` with the password as the body. Authentication can be sent per request as `Authorization: Bearer <password>` or retained on an HTTP keep-alive connection after `POST /auth`. Request bodies are limited to 1 MiB; TLS is not configured by the listener.
 
 ## Run the server
 
@@ -125,9 +139,46 @@ cargo run --release --features capnp -- --protocol capnp --capnp-bind 127.0.0.1:
 
 # RESP and Cap'n Proto RPC on independent TCP listeners with one Kernel
 cargo run --release --features capnp -- --protocol both --bind 127.0.0.1:6380 --capnp-bind 127.0.0.1:6381
+
+# optional gRPC listener only
+cargo run --release --features grpc -- --protocol grpc --grpc-bind 127.0.0.1:6382
+
+# RESP and gRPC over separate listeners with one Kernel
+cargo run --release --features grpc -- --protocol resp+grpc --bind 127.0.0.1:6380 --grpc-bind 127.0.0.1:6382
+
+# REST listener only
+cargo run --release --features rest -- --protocol rest --rest-bind 127.0.0.1:6383
+
+# RESP and REST on separate listeners
+cargo run --release --features rest -- --protocol resp+rest --bind 127.0.0.1:6380 --rest-bind 127.0.0.1:6383
+
+# enable all optional protocol edges on separate listeners
+cargo run --release --features capnp,grpc,rest -- --protocol all
+
+# replica wire: start the replica first (RESP + dedicated replica bind)
+cargo run --release -- --role replica --bind 127.0.0.1:6380 --replica-bind 127.0.0.1:6390
+
+# then the primary (RESP for clients; pushes frames to the replica wire)
+cargo run --release -- --role primary --bind 127.0.0.1:6381 --replica-peer 127.0.0.1:6390
 ```
 
-`JANUS_PROTOCOL=capnp` / `JANUS_PROTOCOL=both` select the same modes through the environment. `JANUS_CAPNP_BIND` configures the Cap'n Proto RPC address. Asking for either mode without compiling the feature exits with an error. To build a Docker image with Cap'n Proto enabled, use `docker build --build-arg JANUS_FEATURES=capnp -t janus:capnp .`.
+`JANUS_PROTOCOL` selects the same modes through the environment. `JANUS_CAPNP_BIND`, `JANUS_GRPC_BIND`, and `JANUS_REST_BIND` configure listener addresses. `JANUS_ROLE`, `JANUS_REPLICA_BIND`, and `JANUS_REPLICA_PEER` configure the optional replica channel. Requesting a protocol without compiling its feature exits with an error. To build a Docker image with all optional protocol edges enabled, use `docker build --build-arg JANUS_FEATURES=capnp,grpc,rest -t janus:all .`.
+
+`--owned-slots` / `JANUS_OWNED_SLOTS` sets the locally served slot ranges. `--slot-map` / `JANUS_SLOT_MAP` advertises slot ranges to clients through RESP. Values use comma-separated slot ranges; the slot map uses `start-end=host:port`. CLI values take precedence over environment values. Omitting owned slots keeps the default full ownership. Slot map endpoints are client-visible addresses and are independent of the listener `--bind` address. Invalid ranges or endpoints fail startup before any listener binds. See [cluster client configuration](docs/cluster-client.md#runtime-configuration).
+
+## Explorer CLI
+
+`janus-explorer` is a read-only RESP client for inspecting a known key and server information:
+
+```bash
+cargo run --release --bin janus-explorer
+# or select an endpoint explicitly
+cargo run --release --bin janus-explorer -- --endpoint 127.0.0.1:6380
+# or use the environment
+JANUS_ENDPOINT=127.0.0.1:6380 cargo run --release --bin janus-explorer
+```
+
+At the prompt, use `get <key>`, `ttl <key>`, `info`, and `quit`. UTF-8 values print as text; other values print as lowercase hexadecimal with a `0x` prefix. The tool does not write data, list keys, or authenticate; a protected server's RESP error is shown and the prompt remains available.
 
 ## Explorer CLI
 
@@ -159,7 +210,7 @@ printf '*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n' | nc 127.0.0.1 6380
 Without `--dbfile` / `JANUS_DBFILE`, `SAVE` returns an error (`ERR save disabled`).
 `--dbfile` and `--wal` cannot both be set (`ERR conflicting persistence`).
 
-Automated coverage lives in `cargo test --workspace` (Tokio TCP e2e harness in `tests/e2e.rs` on an ephemeral port, including EXPIRE/TTL, SAVE/restore, WAL recovery, multi-client shared-store concurrency, MULTI/EXEC/DISCARD transactions, the AUTH / requirepass gate, read-only roles with `NOPERM`, and the in-process primary→replica replication harness). HTTP/3 coverage uses a local test certificate and verifies multiple requests on one QUIC connection, the request body limit, and shared state across HTTP/3 and RESP.
+Automated coverage lives in `cargo test --workspace` (Tokio TCP e2e harness in `tests/e2e.rs` on an ephemeral port, including EXPIRE/TTL, SAVE/restore, WAL recovery, multi-client shared-store concurrency, MULTI/EXEC/DISCARD transactions, the AUTH / requirepass gate, read-only roles with `NOPERM`, the in-process primary→replica harness, `tests/replica_wire_e2e.rs` for the TCP replica channel including full-sync bootstrap, TTL, and invalid-snapshot refusal, `tests/replica_partial_sync_e2e.rs` for backlog partial sync / epoch fallback, and `tests/failover_e2e.rs` for kill → detect → promote → write on the new primary). HTTP/3 coverage uses a local test certificate and verifies multiple requests on one QUIC connection, the request body limit, and shared state across HTTP/3 and RESP.
 
 ## Docker
 
@@ -186,6 +237,18 @@ Compose:
 docker compose up --build
 ```
 
+Single-node Compose remains the default. To run a primary and a read-only replica, use the opt-in HA file:
+
+```bash
+docker compose -f compose.ha.yaml up --build -d
+python3 scripts/smoke-compose-ha.py
+docker compose -f compose.ha.yaml down
+```
+
+The primary RESP listener is published on port `6380`; the replica RESP read path is published on `6382`. The replica wire stays on the Compose network at `replica:6381`. The smoke script writes to the primary and waits until the value is readable from the replica. To change the host ports, set `JANUS_HA_PRIMARY_PORT` and `JANUS_HA_REPLICA_PORT`. Compose does not promote a replica automatically; failover remains an operator or supervisor action described in [single-shard HA operations](docs/ops-ha.md).
+
+For a static two-shard deployment, use compose.cluster.yaml and run python3 scripts/smoke-compose-cluster.py. Shard A is published on 16380 and shard B on 16381. See [distributed Compose deployments](docs/ops-distributed.md) for the ports, environment variables, startup steps, and topology limits.
+
 ## Website
 
 Public landing page (English): source in [`site/`](site/), published via GitHub Pages.
@@ -199,6 +262,9 @@ npm run build
 ## Documentation
 
 - [Architecture](docs/architecture.md)
+- [Cluster client subset](docs/cluster-client.md)
+- [Single-shard HA ops](docs/ops-ha.md)
+- [Distributed Compose deployments](docs/ops-distributed.md)
 - [Vision](docs/vision.md)
 - [Roadmap](docs/roadmap.md)
 - [Glossary](docs/glossary.md)

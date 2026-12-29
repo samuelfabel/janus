@@ -204,9 +204,31 @@ Future modules may subscribe to these events.
 
 # Replica
 
-A copy of data maintained on another node.
+A copy of data maintained on another node over the dedicated replica wire.
 
-Replication is intended for future distributed versions.
+An empty replica (or one whose offset was evicted / epoch mismatched)
+receives a full-sync domain snapshot first, then catch-up mutation records.
+That snapshot payload reuses the same codec as local `SAVE`, but full sync is
+not the operator’s on-disk SAVE file and does not require a shared filesystem.
+When the primary still holds the peer’s offset in its limited backlog and the
+replication epoch matches, reconnect uses **partial sync** (delta records only).
+The primary redials the replica peer after channel loss; promotion bumps the
+epoch and forces full sync for peers on the old epoch. Client writes on a
+replica are rejected until promotion.
+
+---
+
+# WAIT (semi-sync)
+
+Client command that waits for a configurable number of replicas to acknowledge
+the connection's last replicated write (or the primary tip). Opt-in durability
+knob; does not provide strong consistency or replace consensus.
+
+# Config authority
+
+Control-plane component (outside the Kernel) that publishes the current primary
+RESP endpoint so clients and operators can re-point after failover. Not a
+consensus cluster and not Redis Sentinel.
 
 ---
 

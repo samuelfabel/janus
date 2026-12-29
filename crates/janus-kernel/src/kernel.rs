@@ -1,30 +1,47 @@
 //! Kernel: map domain [`Command`](janus_types::Command) to
 //! [`Response`](janus_types::Response) via a [`StorageEngine`].
 
-use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard};
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use janus_storage::{
     engine::{StorageEngine, Ttl},
-    snapshot,
+    snapshot::{self, SnapshotEntry},
     store::SnapshotStore,
     wal::{WalRecord, WalWriter, unix_now_secs},
 };
 use janus_types::{Command, Response};
 
-use crate::replication::{ReplicationRecord, ReplicationSink};
+use crate::replication::{
+    wait_for_replicas, ReplicationProgress, ReplicationRecord, ReplicationSink,
+};
+use crate::slot::{SlotOwnership, slot};
 
 const ERR_SAVE_FAILED: &str = "ERR save failed";
 const ERR_SAVE_DISABLED: &str = "ERR save disabled";
 const ERR_WAL_APPEND_FAILED: &str = "ERR wal append failed";
 const ERR_REPLICATION_FAILED: &str = "ERR replication failed";
+const ERR_READONLY_REPLICA: &str = "READONLY You can't write against a read-only replica";
 const ERR_MULTI_NESTED: &str = "ERR MULTI calls can not be nested";
 const ERR_EXEC_WITHOUT_MULTI: &str = "ERR EXEC without MULTI";
 const ERR_DISCARD_WITHOUT_MULTI: &str = "ERR DISCARD without MULTI";
 const ERR_AUTH_INVALID_PASSWORD: &str = "ERR invalid password";
 const ERR_AUTH_NOT_CONFIGURED: &str = "ERR AUTH called without any password configured";
 const ERR_AUTH_IN_MULTI: &str = "ERR AUTH inside MULTI is not allowed";
+/// Stable domain error when `WAIT` is issued inside MULTI (not queued).
+pub const ERR_WAIT_IN_MULTI: &str = "ERR WAIT inside MULTI is not allowed";
+/// Stable domain error when MULTI/EXEC keys hash to different slots (no host:port).
+pub const ERR_CROSSSLOT: &str = "CROSSSLOT Keys in request don't hash to the same slot";
+/// Stable domain miss when the key's slot is not owned locally (no host:port).
+///
+/// The RESP edge rewrites this into `-MOVED <slot> <endpoint>` when a slot map
+/// is configured (see `janus_protocol::SlotEndpointMap`).
+pub const ERR_SLOT_NOT_OWNED: &str = "ERR slot not owned";
+/// Domain signal while a slot is MIGRATING and the key is absent locally.
+///
+/// The RESP edge rewrites this into `-ASK <slot> <endpoint>` (no host:port here).
+pub const ERR_SLOT_MIGRATING: &str = "ERR slot migrating";
 
 /// Owned domain command held in a MULTI queue (keys/values copied at enqueue).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,11 +79,67 @@ impl QueuedCommand {
             Command::Save => QueuedCommand::Save,
             Command::Info => QueuedCommand::Info,
             Command::Traces => QueuedCommand::Traces,
-            Command::Multi | Command::Exec | Command::Discard | Command::Auth { .. } => {
-                unreachable!("transaction control and AUTH are not queued")
+            Command::Multi
+            | Command::Exec
+            | Command::Discard
+            | Command::Auth { .. }
+            | Command::ClusterSlots
+            | Command::Asking
+            | Command::Wait { .. } => {
+                unreachable!(
+                    "transaction control, AUTH, CLUSTER SLOTS, ASKING, and WAIT are not queued"
+                )
             }
         }
     }
+
+    fn key(&self) -> Option<&[u8]> {
+        match self {
+            QueuedCommand::Set { key, .. }
+            | QueuedCommand::Get { key }
+            | QueuedCommand::Delete { key }
+            | QueuedCommand::Expire { key, .. }
+            | QueuedCommand::Ttl { key } => Some(key.as_slice()),
+            QueuedCommand::Save | QueuedCommand::Info | QueuedCommand::Traces => None,
+        }
+    }
+}
+
+fn command_key<'a>(command: &Command<'a>) -> Option<&'a [u8]> {
+    match command {
+        Command::Set { key, .. }
+        | Command::Get { key }
+        | Command::Delete { key }
+        | Command::Expire { key, .. }
+        | Command::Ttl { key } => Some(*key),
+        Command::Save
+        | Command::Multi
+        | Command::Exec
+        | Command::Discard
+        | Command::Info
+        | Command::Traces
+        | Command::Auth { .. }
+        | Command::ClusterSlots
+        | Command::Asking
+        | Command::Wait { .. } => None,
+    }
+}
+
+/// `Some(ERR_CROSSSLOT)` when queued keyed commands span more than one slot.
+fn cross_slot_error(queued: &[QueuedCommand]) -> Option<&'static str> {
+    let mut seen: Option<u16> = None;
+    for item in queued {
+        let Some(key) = item.key() else {
+            continue;
+        };
+        let key_slot = slot(key);
+        match seen {
+            None => seen = Some(key_slot),
+            Some(existing) if existing != key_slot => return Some(ERR_CROSSSLOT),
+            Some(_) => {}
+        }
+    }
+    None
 }
 
 fn command_span_name(command: &Command<'_>) -> &'static str {
@@ -83,6 +156,9 @@ fn command_span_name(command: &Command<'_>) -> &'static str {
         Command::Info => "INFO",
         Command::Traces => "TRACES",
         Command::Auth { .. } => "AUTH",
+        Command::ClusterSlots => "CLUSTER",
+        Command::Asking => "ASKING",
+        Command::Wait { .. } => "WAIT",
     }
 }
 
@@ -110,7 +186,10 @@ pub fn is_write(command: &Command<'_>) -> bool {
         | Command::Multi
         | Command::Exec
         | Command::Discard
-        | Command::Auth { .. } => false,
+        | Command::Auth { .. }
+        | Command::ClusterSlots
+        | Command::Asking
+        | Command::Wait { .. } => false,
     }
 }
 
@@ -168,6 +247,20 @@ pub fn lock_kernel(mutex: &Mutex<Kernel>) -> MutexGuard<'_, Kernel> {
 /// and [`is_write`] classifies commands so the Protocol Instance can deny
 /// writes on read-only connections. With only a read-only password set, every
 /// authenticated connection is read-only.
+///
+/// Composition may clear [`Kernel::accepts_writes`] on a replica so client
+/// writes fail with [`READONLY`](ERR_READONLY_REPLICA) until promotion.
+/// Replica-wire apply uses [`apply_replication_record`], which bypasses that
+/// gate.
+///
+/// Composition may restrict [`Kernel::owned_slots`] for multi-shard layouts.
+/// Keys outside the set fail with [`ERR_SLOT_NOT_OWNED`](ERR_SLOT_NOT_OWNED)
+/// (no host:port). Default ownership is every slot (single-node).
+///
+/// During control-plane resharding, a slot may be marked **MIGRATING** (still
+/// owned; absent keys signal [`ERR_SLOT_MIGRATING`](ERR_SLOT_MIGRATING)) or
+/// **IMPORTING** (not stably owned; one command is allowed when the RESP edge
+/// passes `asking`). Endpoints stay at the protocol / control-plane edge.
 pub struct Kernel {
     storage: Box<dyn StorageEngine>,
     requirepass: Option<Vec<u8>>,
@@ -175,6 +268,16 @@ pub struct Kernel {
     store: Option<Box<dyn SnapshotStore>>,
     wal: Option<WalWriter>,
     replication: Option<Box<dyn ReplicationSink>>,
+    /// Injected peer-ack / tip view for [`Command::Wait`] (composition-owned).
+    progress: Option<Arc<dyn ReplicationProgress>>,
+    /// When `false`, client write commands are rejected (replica / demoted node).
+    accepts_writes: bool,
+    /// Slots this node owns (default: all 16384).
+    owned_slots: SlotOwnership,
+    /// Slots leaving this node (still in [`owned_slots`] until finish).
+    migrating_slots: HashSet<u16>,
+    /// Slots arriving on this node (not yet in [`owned_slots`]).
+    importing_slots: HashSet<u16>,
     in_multi: bool,
     multi_queue: Vec<QueuedCommand>,
     total_commands: u64,
@@ -208,6 +311,11 @@ impl Kernel {
             store: None,
             wal: None,
             replication: None,
+            progress: None,
+            accepts_writes: true,
+            owned_slots: SlotOwnership::all(),
+            migrating_slots: HashSet::new(),
+            importing_slots: HashSet::new(),
             in_multi: false,
             multi_queue: Vec::new(),
             total_commands: 0,
@@ -238,6 +346,11 @@ impl Kernel {
             store: Some(store),
             wal: None,
             replication: None,
+            progress: None,
+            accepts_writes: true,
+            owned_slots: SlotOwnership::all(),
+            migrating_slots: HashSet::new(),
+            importing_slots: HashSet::new(),
             in_multi: false,
             multi_queue: Vec::new(),
             total_commands: 0,
@@ -262,6 +375,11 @@ impl Kernel {
             store: None,
             wal: Some(wal),
             replication: None,
+            progress: None,
+            accepts_writes: true,
+            owned_slots: SlotOwnership::all(),
+            migrating_slots: HashSet::new(),
+            importing_slots: HashSet::new(),
             in_multi: false,
             multi_queue: Vec::new(),
             total_commands: 0,
@@ -292,6 +410,11 @@ impl Kernel {
             store: None,
             wal: None,
             replication: Some(sink),
+            progress: None,
+            accepts_writes: true,
+            owned_slots: SlotOwnership::all(),
+            migrating_slots: HashSet::new(),
+            importing_slots: HashSet::new(),
             in_multi: false,
             multi_queue: Vec::new(),
             total_commands: 0,
@@ -300,6 +423,150 @@ impl Kernel {
             next_span_id: 0,
             spans: VecDeque::new(),
         }
+    }
+
+    /// Attach a replication sink after composition (for example primary + WAL).
+    ///
+    /// Does not change when the Kernel calls `replicate` — only which sink receives
+    /// records after successful Set / Delete / Expire.
+    pub fn with_replication(mut self, sink: Box<dyn ReplicationSink>) -> Self {
+        self.replication = Some(sink);
+        self
+    }
+
+    /// Attach a replication progress view for [`Command::Wait`] (I4: no sockets).
+    pub fn with_replication_progress(
+        mut self,
+        progress: Arc<dyn ReplicationProgress>,
+    ) -> Self {
+        self.progress = Some(progress);
+        self
+    }
+
+    /// Shared progress handle for protocol-edge WAIT loops (lock released while waiting).
+    pub fn replication_progress(&self) -> Option<Arc<dyn ReplicationProgress>> {
+        self.progress.clone()
+    }
+
+    /// Current primary tip offset (`0` when no progress is injected).
+    pub fn tip_offset(&self) -> u64 {
+        self.progress
+            .as_ref()
+            .map(|p| p.tip_offset())
+            .unwrap_or(0)
+    }
+
+    /// Whether this Kernel is inside a MULTI transaction.
+    pub fn in_multi(&self) -> bool {
+        self.in_multi
+    }
+
+    /// Whether client write commands are accepted (`true` for primary / single-node).
+    pub fn accepts_writes(&self) -> bool {
+        self.accepts_writes
+    }
+
+    /// Enable or deny client writes (composition-owned node role flag).
+    ///
+    /// Replica-wire apply via [`apply_replication_record`] ignores this flag.
+    pub fn set_accepts_writes(&mut self, accepts: bool) {
+        self.accepts_writes = accepts;
+    }
+
+    /// Builder: start as a read-only replica for client writes.
+    pub fn with_accepts_writes(mut self, accepts: bool) -> Self {
+        self.accepts_writes = accepts;
+        self
+    }
+
+    /// Slots this Kernel owns (default: all 16384).
+    pub fn owned_slots(&self) -> &SlotOwnership {
+        &self.owned_slots
+    }
+
+    /// Replace local slot ownership (composition-owned; no host:port).
+    pub fn set_owned_slots(&mut self, ownership: SlotOwnership) {
+        self.owned_slots = ownership;
+    }
+
+    /// Builder: restrict which slots this Kernel owns.
+    pub fn with_owned_slots(mut self, ownership: SlotOwnership) -> Self {
+        self.owned_slots = ownership;
+        self
+    }
+
+    /// Mark `slot` as MIGRATING on the source (must already be owned).
+    pub fn begin_migrating(&mut self, slot: u16) {
+        if self.owned_slots.contains(slot) {
+            self.migrating_slots.insert(slot);
+            self.importing_slots.remove(&slot);
+        }
+    }
+
+    /// Mark `slot` as IMPORTING on the destination (not stably owned yet).
+    pub fn begin_importing(&mut self, slot: u16) {
+        if !self.owned_slots.contains(slot) {
+            self.importing_slots.insert(slot);
+            self.migrating_slots.remove(&slot);
+        }
+    }
+
+    /// Finish migration on the **source**: drop ownership and clear MIGRATING.
+    ///
+    /// Live keys hashing to `slot` are deleted locally after the filtered
+    /// export has been applied on the destination.
+    pub fn finish_migrate_source(&mut self, slot: u16) {
+        self.migrating_slots.remove(&slot);
+        for entry in self.export_slot(slot) {
+            let _ = self.storage.delete(&entry.key);
+        }
+        self.owned_slots.remove(slot);
+    }
+
+    /// Finish migration on the **destination**: take stable ownership and clear IMPORTING.
+    pub fn finish_migrate_destination(&mut self, slot: u16) {
+        self.importing_slots.remove(&slot);
+        self.owned_slots.insert(slot);
+    }
+
+    /// `true` when `slot` is in the MIGRATING set.
+    pub fn is_migrating(&self, slot: u16) -> bool {
+        self.migrating_slots.contains(&slot)
+    }
+
+    /// `true` when `slot` is in the IMPORTING set.
+    pub fn is_importing(&self, slot: u16) -> bool {
+        self.importing_slots.contains(&slot)
+    }
+
+    /// Export live entries whose keys hash to `slot` (filtered snapshot path).
+    pub fn export_slot(&mut self, target_slot: u16) -> Vec<SnapshotEntry> {
+        self.storage
+            .export_snapshot()
+            .into_iter()
+            .filter(|e| slot(&e.key) == target_slot)
+            .collect()
+    }
+
+    /// Merge-import slot entries (does not clear unrelated keys).
+    pub fn import_slot_entries(&mut self, entries: &[SnapshotEntry]) {
+        for entry in entries {
+            self.storage.set(&entry.key, &entry.value);
+            if let Some(secs) = entry.ttl_secs {
+                let deadline = self.storage.now() + Duration::from_secs(secs);
+                let _ = self.storage.expire_at(&entry.key, deadline);
+            }
+        }
+    }
+
+    /// Like [`execute`](Self::execute), but allow one keyed command against an IMPORTING slot.
+    pub fn execute_asking(&mut self, command: &Command<'_>) -> Response {
+        self.execute_inner(command, true)
+    }
+
+    /// Drop the replication sink (demoted / standalone node no longer pushes).
+    pub fn clear_replication(&mut self) {
+        self.replication = None;
     }
 
     /// Requires `password` for [`Command::Auth`]. Without this call the
@@ -341,7 +608,22 @@ impl Kernel {
 
     /// Runs `command` and returns a domain response (no RESP bytes).
     pub fn execute(&mut self, command: &Command<'_>) -> Response {
+        self.execute_inner(command, false)
+    }
+
+    fn execute_inner(&mut self, command: &Command<'_>, asking: bool) -> Response {
+        if !self.accepts_writes && is_write(command) {
+            self.total_commands = self.total_commands.saturating_add(1);
+            self.record_span(command_span_name(command));
+            return Response::Error(ERR_READONLY_REPLICA.to_string());
+        }
         match command {
+            Command::Asking => {
+                // Domain no-op; the RESP edge owns the one-shot connection flag.
+                self.total_commands = self.total_commands.saturating_add(1);
+                self.record_span("ASKING");
+                Response::Empty
+            }
             Command::Multi => {
                 self.total_commands = self.total_commands.saturating_add(1);
                 self.record_span("MULTI");
@@ -360,9 +642,12 @@ impl Kernel {
                 }
                 self.in_multi = false;
                 let queued = std::mem::take(&mut self.multi_queue);
+                if let Some(msg) = cross_slot_error(&queued) {
+                    return Response::Error(msg.to_string());
+                }
                 let mut results = Vec::with_capacity(queued.len());
                 for item in queued {
-                    results.push(self.apply_queued(item));
+                    results.push(self.apply_queued(item, false));
                 }
                 Response::Array(results)
             }
@@ -381,43 +666,65 @@ impl Kernel {
                 self.record_span("AUTH");
                 Response::Error(ERR_AUTH_IN_MULTI.to_string())
             }
+            Command::Wait { .. } if self.in_multi => {
+                self.total_commands = self.total_commands.saturating_add(1);
+                self.record_span("WAIT");
+                Response::Error(ERR_WAIT_IN_MULTI.to_string())
+            }
             other if self.in_multi => {
                 // Queued commands do not bump total_commands until Exec applies them.
                 self.multi_queue.push(QueuedCommand::from_command(other));
                 Response::Queued
             }
-            other => self.execute_immediate(other),
+            other => self.execute_immediate(other, asking),
         }
     }
 
-    fn apply_queued(&mut self, queued: QueuedCommand) -> Response {
+    fn apply_queued(&mut self, queued: QueuedCommand, asking: bool) -> Response {
         match queued {
-            QueuedCommand::Set { key, value } => self.execute_immediate(&Command::Set {
-                key: key.as_slice(),
-                value: value.as_slice(),
-            }),
+            QueuedCommand::Set { key, value } => self.execute_immediate(
+                &Command::Set {
+                    key: key.as_slice(),
+                    value: value.as_slice(),
+                },
+                asking,
+            ),
             QueuedCommand::Get { key } => {
-                self.execute_immediate(&Command::Get { key: key.as_slice() })
+                self.execute_immediate(&Command::Get { key: key.as_slice() }, asking)
             }
             QueuedCommand::Delete { key } => {
-                self.execute_immediate(&Command::Delete { key: key.as_slice() })
+                self.execute_immediate(&Command::Delete { key: key.as_slice() }, asking)
             }
-            QueuedCommand::Expire { key, seconds } => self.execute_immediate(&Command::Expire {
-                key: key.as_slice(),
-                seconds,
-            }),
+            QueuedCommand::Expire { key, seconds } => self.execute_immediate(
+                &Command::Expire {
+                    key: key.as_slice(),
+                    seconds,
+                },
+                asking,
+            ),
             QueuedCommand::Ttl { key } => {
-                self.execute_immediate(&Command::Ttl { key: key.as_slice() })
+                self.execute_immediate(&Command::Ttl { key: key.as_slice() }, asking)
             }
-            QueuedCommand::Save => self.execute_immediate(&Command::Save),
-            QueuedCommand::Info => self.execute_immediate(&Command::Info),
-            QueuedCommand::Traces => self.execute_immediate(&Command::Traces),
+            QueuedCommand::Save => self.execute_immediate(&Command::Save, asking),
+            QueuedCommand::Info => self.execute_immediate(&Command::Info, asking),
+            QueuedCommand::Traces => self.execute_immediate(&Command::Traces, asking),
         }
     }
 
-    fn execute_immediate(&mut self, command: &Command<'_>) -> Response {
+    fn execute_immediate(&mut self, command: &Command<'_>, asking: bool) -> Response {
         self.total_commands = self.total_commands.saturating_add(1);
         self.record_span(command_span_name(command));
+        if let Some(key) = command_key(command) {
+            let key_slot = slot(key);
+            if self.owned_slots.contains(key_slot) {
+                if self.migrating_slots.contains(&key_slot) && self.storage.get(key).is_none() {
+                    // Absent key on a MIGRATING slot → edge rewrites to -ASK.
+                    return Response::Error(ERR_SLOT_MIGRATING.to_string());
+                }
+            } else if !(asking && self.importing_slots.contains(&key_slot)) {
+                return Response::Error(ERR_SLOT_NOT_OWNED.to_string());
+            }
+        }
         match command {
             Command::Set { key, value } => {
                 self.storage.set(key, value);
@@ -495,6 +802,29 @@ impl Kernel {
             Command::Info => Response::Value(Some(self.format_info())),
             Command::Traces => Response::Value(Some(self.format_traces())),
             Command::Auth { password } => self.auth(password),
+            // Discovery is composition-owned; Protocol answers CLUSTER SLOTS from
+            // the slot map. Reaching the Kernel means no map was wired.
+            Command::ClusterSlots => {
+                Response::Error("ERR slot map not configured".to_string())
+            }
+            // ASKING is handled in execute_inner / at the RESP edge.
+            Command::Asking => Response::Empty,
+            Command::Wait {
+                numreplicas,
+                timeout_ms,
+            } => {
+                // Prefer the RESP edge wait loop (releases the Kernel mutex).
+                // Direct Kernel::execute still supports a single-shot / timed poll
+                // against the injected progress handle (target = tip when no
+                // connection-local offset is available).
+                let target = self.tip_offset();
+                Response::Integer(wait_for_replicas(
+                    self.progress.as_ref(),
+                    *numreplicas,
+                    *timeout_ms,
+                    target,
+                ))
+            }
             Command::Multi | Command::Exec | Command::Discard => {
                 unreachable!("transaction control handled in execute")
             }
@@ -541,10 +871,16 @@ impl Kernel {
     }
 
     fn replicate(&mut self, record: &ReplicationRecord) -> Result<(), ()> {
-        let Some(sink) = self.replication.as_mut() else {
+        let Some(mut sink) = self.replication.take() else {
             return Ok(());
         };
-        sink.replicate(record)
+        let mut result = sink.replicate(record);
+        if result.is_err() && sink.needs_snapshot_bootstrap() {
+            let bytes = self.export_replication_snapshot();
+            result = sink.send_snapshot(&bytes);
+        }
+        self.replication = Some(sink);
+        result
     }
 
     fn auth(&self, password: &[u8]) -> Response {
@@ -572,22 +908,64 @@ impl Kernel {
 
 /// Apply a replication record on a replica kernel (no sink required).
 ///
-/// Maps each [`ReplicationRecord`] to the matching domain [`Command`] and runs
-/// [`Kernel::execute`]. Expire deadlines are relative to the replica's
+/// Maps each [`ReplicationRecord`] to the matching domain mutation and applies
+/// it even when [`Kernel::accepts_writes`] is `false` (client writes stay
+/// denied until promotion). Expire deadlines are relative to the replica's
 /// `storage.now()` at apply time.
 pub fn apply_replication_record(kernel: &mut Kernel, record: &ReplicationRecord) -> Response {
     match record {
-        ReplicationRecord::Set { key, value } => kernel.execute(&Command::Set {
-            key: key.as_slice(),
-            value: value.as_slice(),
-        }),
+        ReplicationRecord::Set { key, value } => kernel.execute_immediate(
+            &Command::Set {
+                key: key.as_slice(),
+                value: value.as_slice(),
+            },
+            false,
+        ),
         ReplicationRecord::Delete { key } => {
-            kernel.execute(&Command::Delete { key: key.as_slice() })
+            kernel.execute_immediate(&Command::Delete { key: key.as_slice() }, false)
         }
-        ReplicationRecord::Expire { key, seconds } => kernel.execute(&Command::Expire {
-            key: key.as_slice(),
-            seconds: *seconds,
-        }),
+        ReplicationRecord::Expire { key, seconds } => kernel.execute_immediate(
+            &Command::Expire {
+                key: key.as_slice(),
+                seconds: *seconds,
+            },
+            false,
+        ),
+    }
+}
+
+/// Decode a domain snapshot and replace replica storage.
+///
+/// Decode runs before import so a truncated or invalid blob leaves existing
+/// storage untouched (no silent partial apply).
+pub fn apply_bootstrap_snapshot(
+    kernel: &mut Kernel,
+    bytes: &[u8],
+) -> Result<(), snapshot::SnapshotError> {
+    let entries = snapshot::decode(bytes)?;
+    kernel.storage.import_snapshot(&entries);
+    Ok(())
+}
+
+impl Kernel {
+    /// Export live storage as `JANUSNAP` bytes for replica full sync.
+    ///
+    /// Uses the same codec as local `SAVE`, but the bytes are a replication
+    /// payload — not a requirement to read the operator's on-disk SAVE file.
+    pub fn export_replication_snapshot(&mut self) -> Vec<u8> {
+        snapshot::encode(&self.storage.export_snapshot())
+    }
+
+    /// Full-sync handoff: export domain snapshot and send it on the sink.
+    ///
+    /// Consistency policy: the caller holds exclusive Kernel access for the
+    /// duration of export + `send_snapshot`, so client writes are paused for
+    /// the handoff. After this returns, incremental `replicate` calls catch
+    /// the replica up. Does not read or write the local SAVE file path.
+    pub fn bootstrap_replica(&mut self) -> Result<(), ()> {
+        let bytes = self.export_replication_snapshot();
+        let sink = self.replication.as_mut().ok_or(())?;
+        sink.send_snapshot(&bytes)
     }
 }
 
@@ -600,6 +978,7 @@ mod tests {
         thread,
     };
 
+    use crate::replication::FakeReplicationSink;
     use janus_storage::{
         clock::FakeClock,
         engine::Ttl,
@@ -1315,19 +1694,49 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_snapshot_round_trip_and_invalid_refused() {
+        let mut primary =
+            Kernel::with_replica(MemoryStorageEngine::new(), Box::new(FakeReplicationSink::new()));
+        assert_eq!(
+            primary.execute(&Command::Set {
+                key: KEY,
+                value: VALUE,
+            }),
+            Response::Empty
+        );
+        let bytes = primary.export_replication_snapshot();
+        primary.bootstrap_replica().expect("send_snapshot no-op ok");
+
+        let mut replica = Kernel::new(MemoryStorageEngine::new());
+        apply_bootstrap_snapshot(&mut replica, &bytes).expect("import");
+        assert_eq!(
+            replica.execute(&Command::Get { key: KEY }),
+            Response::Value(Some(VALUE.to_vec()))
+        );
+
+        // Truncated blob must not clear existing replica state.
+        assert!(apply_bootstrap_snapshot(&mut replica, b"JANUS").is_err());
+        assert_eq!(
+            replica.execute(&Command::Get { key: KEY }),
+            Response::Value(Some(VALUE.to_vec()))
+        );
+    }
+
+    #[test]
     fn multi_set_set_exec_get_hits() {
+        // Same-slot keys via hash tags (cross-slot MULTI is rejected separately).
         let mut kernel = Kernel::new(MemoryStorageEngine::new());
         assert_eq!(kernel.execute(&Command::Multi), Response::Empty);
         assert_eq!(
             kernel.execute(&Command::Set {
-                key: b"a",
+                key: b"{t}a",
                 value: b"1",
             }),
             Response::Queued
         );
         assert_eq!(
             kernel.execute(&Command::Set {
-                key: b"b",
+                key: b"{t}b",
                 value: b"2",
             }),
             Response::Queued
@@ -1337,11 +1746,11 @@ mod tests {
             Response::Array(vec![Response::Empty, Response::Empty])
         );
         assert_eq!(
-            kernel.execute(&Command::Get { key: b"a" }),
+            kernel.execute(&Command::Get { key: b"{t}a" }),
             Response::Value(Some(b"1".to_vec()))
         );
         assert_eq!(
-            kernel.execute(&Command::Get { key: b"b" }),
+            kernel.execute(&Command::Get { key: b"{t}b" }),
             Response::Value(Some(b"2".to_vec()))
         );
     }
@@ -1682,6 +2091,46 @@ mod tests {
     }
 
     #[test]
+    fn replica_write_gate_rejects_client_writes_until_promoted() {
+        let mut kernel = Kernel::new(MemoryStorageEngine::new()).with_accepts_writes(false);
+        assert!(!kernel.accepts_writes());
+        assert_eq!(
+            kernel.execute(&Command::Set {
+                key: b"k",
+                value: b"v",
+            }),
+            Response::Error(ERR_READONLY_REPLICA.to_string())
+        );
+        assert_eq!(
+            kernel.execute(&Command::Get { key: b"k" }),
+            Response::Value(None)
+        );
+        // Wire apply still mutates storage.
+        assert_eq!(
+            apply_replication_record(
+                &mut kernel,
+                &ReplicationRecord::Set {
+                    key: b"k".to_vec(),
+                    value: b"from-wire".to_vec(),
+                }
+            ),
+            Response::Empty
+        );
+        assert_eq!(
+            kernel.execute(&Command::Get { key: b"k" }),
+            Response::Value(Some(b"from-wire".to_vec()))
+        );
+        kernel.set_accepts_writes(true);
+        assert_eq!(
+            kernel.execute(&Command::Set {
+                key: b"k",
+                value: b"promoted",
+            }),
+            Response::Empty
+        );
+    }
+
+    #[test]
     fn is_write_classifies_every_command() {
         let writes = [
             Command::Set {
@@ -1704,6 +2153,12 @@ mod tests {
             Command::Exec,
             Command::Discard,
             Command::Auth { password: PASSWORD },
+            Command::ClusterSlots,
+            Command::Asking,
+            Command::Wait {
+                numreplicas: 1,
+                timeout_ms: 0,
+            },
         ];
         for command in &writes {
             assert!(is_write(command), "{command:?} should be a write");
@@ -1711,5 +2166,233 @@ mod tests {
         for command in &non_writes {
             assert!(!is_write(command), "{command:?} should not be a write");
         }
+    }
+
+    #[test]
+    fn wait_inside_multi_is_rejected() {
+        let mut kernel = Kernel::new(MemoryStorageEngine::new());
+        assert_eq!(kernel.execute(&Command::Multi), Response::Empty);
+        assert_eq!(
+            kernel.execute(&Command::Wait {
+                numreplicas: 1,
+                timeout_ms: 100,
+            }),
+            Response::Error(ERR_WAIT_IN_MULTI.to_string())
+        );
+        assert!(kernel.in_multi());
+        assert_eq!(
+            kernel.execute(&Command::Set {
+                key: KEY,
+                value: VALUE,
+            }),
+            Response::Queued
+        );
+    }
+
+    #[test]
+    fn wait_without_progress_returns_zero() {
+        let mut kernel = Kernel::new(MemoryStorageEngine::new());
+        assert_eq!(
+            kernel.execute(&Command::Wait {
+                numreplicas: 1,
+                timeout_ms: 50,
+            }),
+            Response::Integer(0)
+        );
+    }
+
+    #[test]
+    fn full_ownership_preserves_single_key_behavior() {
+        let mut kernel = Kernel::new(MemoryStorageEngine::new());
+        assert!(kernel.owned_slots().is_full());
+        assert_eq!(
+            kernel.execute(&Command::Set {
+                key: b"foo",
+                value: b"1",
+            }),
+            Response::Empty
+        );
+        assert_eq!(
+            kernel.execute(&Command::Get { key: b"foo" }),
+            Response::Value(Some(b"1".to_vec()))
+        );
+        assert_eq!(
+            kernel.execute(&Command::Delete { key: b"foo" }),
+            Response::Deleted(true)
+        );
+    }
+
+    #[test]
+    fn partial_ownership_rejects_unowned_key_without_host_port() {
+        let foo_slot = crate::slot::slot(b"foo");
+        let mut kernel = Kernel::new(MemoryStorageEngine::new())
+            .with_owned_slots(SlotOwnership::from_slots([foo_slot]));
+        assert_eq!(
+            kernel.execute(&Command::Set {
+                key: b"foo",
+                value: b"ok",
+            }),
+            Response::Empty
+        );
+        let err = kernel.execute(&Command::Get { key: b"bar" });
+        assert_eq!(err, Response::Error(ERR_SLOT_NOT_OWNED.to_string()));
+        if let Response::Error(msg) = err {
+            assert!(!msg.contains(':'));
+            assert!(!msg.contains("MOVED"));
+        }
+    }
+
+    #[test]
+    fn multi_cross_slot_fails_with_stable_domain_error() {
+        let mut kernel = Kernel::new(MemoryStorageEngine::new());
+        assert_eq!(kernel.execute(&Command::Multi), Response::Empty);
+        assert_eq!(
+            kernel.execute(&Command::Set {
+                key: b"foo",
+                value: b"1",
+            }),
+            Response::Queued
+        );
+        assert_eq!(
+            kernel.execute(&Command::Set {
+                key: b"bar",
+                value: b"2",
+            }),
+            Response::Queued
+        );
+        assert_eq!(
+            kernel.execute(&Command::Exec),
+            Response::Error(ERR_CROSSSLOT.to_string())
+        );
+        // Transaction aborted: neither key was applied.
+        assert_eq!(
+            kernel.execute(&Command::Get { key: b"foo" }),
+            Response::Value(None)
+        );
+        assert_eq!(
+            kernel.execute(&Command::Get { key: b"bar" }),
+            Response::Value(None)
+        );
+    }
+
+    #[test]
+    fn multi_same_slot_hash_tags_succeed() {
+        let mut kernel = Kernel::new(MemoryStorageEngine::new());
+        assert_eq!(kernel.execute(&Command::Multi), Response::Empty);
+        assert_eq!(
+            kernel.execute(&Command::Set {
+                key: b"{user}a",
+                value: b"1",
+            }),
+            Response::Queued
+        );
+        assert_eq!(
+            kernel.execute(&Command::Set {
+                key: b"{user}b",
+                value: b"2",
+            }),
+            Response::Queued
+        );
+        assert_eq!(
+            kernel.execute(&Command::Exec),
+            Response::Array(vec![Response::Empty, Response::Empty])
+        );
+        assert_eq!(
+            kernel.execute(&Command::Get { key: b"{user}a" }),
+            Response::Value(Some(b"1".to_vec()))
+        );
+        assert_eq!(
+            kernel.execute(&Command::Get { key: b"{user}b" }),
+            Response::Value(Some(b"2".to_vec()))
+        );
+    }
+
+    #[test]
+    fn migrating_absent_key_signals_domain_ask_without_host_port() {
+        let foo_slot = crate::slot::slot(b"foo");
+        let mut source = Kernel::new(MemoryStorageEngine::new())
+            .with_owned_slots(SlotOwnership::from_slots([foo_slot]));
+        source.begin_migrating(foo_slot);
+        assert!(source.is_migrating(foo_slot));
+        let err = source.execute(&Command::Get { key: b"foo" });
+        assert_eq!(err, Response::Error(ERR_SLOT_MIGRATING.to_string()));
+        if let Response::Error(msg) = err {
+            assert!(!msg.contains(':'));
+            assert!(!msg.contains("ASK "));
+            assert!(!msg.contains("MOVED"));
+        }
+        assert_eq!(
+            source.execute(&Command::Set {
+                key: b"foo",
+                value: b"here",
+            }),
+            Response::Error(ERR_SLOT_MIGRATING.to_string())
+        );
+    }
+
+    #[test]
+    fn migrating_present_key_serves_locally() {
+        let foo_slot = crate::slot::slot(b"foo");
+        let mut source = Kernel::new(MemoryStorageEngine::new())
+            .with_owned_slots(SlotOwnership::from_slots([foo_slot]));
+        assert_eq!(
+            source.execute(&Command::Set {
+                key: b"foo",
+                value: b"v",
+            }),
+            Response::Empty
+        );
+        source.begin_migrating(foo_slot);
+        assert_eq!(
+            source.execute(&Command::Get { key: b"foo" }),
+            Response::Value(Some(b"v".to_vec()))
+        );
+    }
+
+    #[test]
+    fn importing_requires_asking_then_slot_transfer_completes() {
+        let foo_slot = crate::slot::slot(b"foo");
+        let mut source = Kernel::new(MemoryStorageEngine::new())
+            .with_owned_slots(SlotOwnership::from_slots([foo_slot]));
+        let mut dest =
+            Kernel::new(MemoryStorageEngine::new()).with_owned_slots(SlotOwnership::from_slots([]));
+
+        assert_eq!(
+            source.execute(&Command::Set {
+                key: b"foo",
+                value: b"migrated",
+            }),
+            Response::Empty
+        );
+        source.begin_migrating(foo_slot);
+        dest.begin_importing(foo_slot);
+
+        assert_eq!(
+            dest.execute(&Command::Get { key: b"foo" }),
+            Response::Error(ERR_SLOT_NOT_OWNED.to_string())
+        );
+
+        let entries = source.export_slot(foo_slot);
+        assert_eq!(entries.len(), 1);
+        dest.import_slot_entries(&entries);
+        assert_eq!(
+            dest.execute_asking(&Command::Get { key: b"foo" }),
+            Response::Value(Some(b"migrated".to_vec()))
+        );
+
+        source.finish_migrate_source(foo_slot);
+        dest.finish_migrate_destination(foo_slot);
+        assert!(!source.is_migrating(foo_slot));
+        assert!(!dest.is_importing(foo_slot));
+        assert!(!source.owned_slots().contains(foo_slot));
+        assert!(dest.owned_slots().contains(foo_slot));
+        assert_eq!(
+            dest.execute(&Command::Get { key: b"foo" }),
+            Response::Value(Some(b"migrated".to_vec()))
+        );
+        assert_eq!(
+            source.execute(&Command::Get { key: b"foo" }),
+            Response::Error(ERR_SLOT_NOT_OWNED.to_string())
+        );
     }
 }

@@ -106,22 +106,9 @@ assert_eq!(page.next_offset, 0);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-### Storage key pages
-
-`StorageEngine::keys_page(offset, count)` returns live keys in lexicographic byte order without reading their values. Use offset `0` for the first page, then pass back `next_offset`; it is `0` when there are no more pages. Counts must be from `1` through `1000`; `DEFAULT_KEY_PAGE_COUNT` is `10`. The offset is a numeric `u64`, and pages do not provide a snapshot if keys change between calls.
-
-```rust
-use janus_storage::{MemoryStorageEngine, StorageEngine, DEFAULT_KEY_PAGE_COUNT};
-
-let mut storage = MemoryStorageEngine::new();
-storage.set(b"alpha", b"value");
-let page = storage.keys_page(0, DEFAULT_KEY_PAGE_COUNT)?;
-assert_eq!(page.keys, vec![b"alpha".to_vec()]);
-assert_eq!(page.next_offset, 0);
-# Ok::<(), Box<dyn std::error::Error>>(())
-```
-
 The Kernel exposes the same operation through `Command::Scan { cursor, count }`. It returns `Response::Array([cursor, keys])`, where the cursor is a decimal byte string and keys are an array of opaque byte values; an empty key page is an empty inner array with cursor `0`. Invalid counts return `Response::Error`. SCAN executes immediately inside `MULTI` and leaves the transaction queue unchanged.
+
+Over RESP, use `SCAN cursor` or `SCAN cursor COUNT count`. The cursor must be a decimal `u64`; COUNT defaults to `10` and accepts values from `1` through `1000`. `MATCH` and `CLUSTER SCAN` are not supported. The response is a two-element array containing the next cursor as a bulk string and the page of keys as an array of bulk strings.
 
 The HTTP/3 endpoint is experimental and opt-in for Rust library callers. `janus-http3::bind` configures a Quinn endpoint with ALPN `h3`, TLS 1.3, and 0-RTT disabled. Pass it with a bound TCP listener to `janus::serve_with_http3` to share one Kernel between RESP and HTTP/3. The supported HTTP routes are `GET`, `PUT`, and `DELETE /keys/{key}`; values are opaque bytes and request bodies are limited to 1 MiB. The command-line server, Docker image, and Compose configuration continue to expose TCP + RESP only.
 

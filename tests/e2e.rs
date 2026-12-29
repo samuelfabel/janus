@@ -268,6 +268,10 @@ fn read_bulk_payload(stream: &mut TcpStream) -> Vec<u8> {
 }
 
 const SET_KEY_VALUE: &[u8] = b"*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n";
+const SET_ALPHA: &[u8] = b"*3\r\n$3\r\nSET\r\n$5\r\nalpha\r\n$1\r\na\r\n";
+const SET_BETA: &[u8] = b"*3\r\n$3\r\nSET\r\n$4\r\nbeta\r\n$1\r\nb\r\n";
+const SCAN_FIRST: &[u8] = b"*4\r\n$4\r\nSCAN\r\n$1\r\n0\r\n$5\r\nCOUNT\r\n$1\r\n1\r\n";
+const SCAN_SECOND: &[u8] = b"*4\r\n$4\r\nSCAN\r\n$1\r\n1\r\n$5\r\nCOUNT\r\n$1\r\n1\r\n";
 const GET_KEY: &[u8] = b"*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n";
 const GET_MISSING: &[u8] = b"*2\r\n$3\r\nGET\r\n$7\r\nmissing\r\n";
 const INFO: &[u8] = b"*1\r\n$4\r\nINFO\r\n";
@@ -290,6 +294,25 @@ async fn e2e_set_then_get_same_connection() {
 
     client.write_all(GET_KEY).unwrap();
     assert_eq!(read_exact(&mut client, 11), b"$5\r\nvalue\r\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_scan_returns_resp_pages_with_next_cursor() {
+    let addr = start_server().await;
+    let mut client = connect(&addr);
+
+    for set in [SET_BETA, SET_ALPHA] {
+        client.write_all(set).unwrap();
+        assert_eq!(read_exact(&mut client, 5), b"+OK\r\n");
+    }
+
+    client.write_all(SCAN_FIRST).unwrap();
+    let first = b"*2\r\n$1\r\n1\r\n*1\r\n$5\r\nalpha\r\n";
+    assert_eq!(read_exact(&mut client, first.len()), first);
+
+    client.write_all(SCAN_SECOND).unwrap();
+    let second = b"*2\r\n$1\r\n0\r\n*1\r\n$4\r\nbeta\r\n";
+    assert_eq!(read_exact(&mut client, second.len()), second);
 }
 
 /// A3 / V1-SCOPE sequence: SET a, SET b, GET a, GET b, DEL a, GET a.

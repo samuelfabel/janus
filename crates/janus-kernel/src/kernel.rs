@@ -1150,17 +1150,17 @@ mod tests {
     fn scan_does_not_change_values_ttls_or_transaction_queue() {
         let (mut kernel, _) = kernel_with_fake_clock();
         kernel.execute(&Command::Set {
-            key: b"existing",
+            key: b"{scan}existing",
             value: b"value",
         });
         kernel.execute(&Command::Expire {
-            key: b"existing",
+            key: b"{scan}existing",
             seconds: 60,
         });
         assert_eq!(kernel.execute(&Command::Multi), Response::Empty);
         assert_eq!(
             kernel.execute(&Command::Set {
-                key: b"queued",
+                key: b"{scan}queued",
                 value: b"later",
             }),
             Response::Queued
@@ -1174,7 +1174,7 @@ mod tests {
             scan,
             Response::Array(vec![
                 Response::Value(Some(b"0".to_vec())),
-                Response::Array(vec![Response::Value(Some(b"existing".to_vec()))]),
+                Response::Array(vec![Response::Value(Some(b"{scan}existing".to_vec()))]),
             ])
         );
         assert!(!is_write(&Command::Scan {
@@ -1182,7 +1182,7 @@ mod tests {
             count: 10,
         }));
         assert_eq!(
-            kernel.execute(&Command::Get { key: b"existing" }),
+            kernel.execute(&Command::Get { key: b"{scan}existing" }),
             Response::Queued
         );
         assert_eq!(
@@ -1193,7 +1193,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            kernel.execute(&Command::Ttl { key: b"existing" }),
+            kernel.execute(&Command::Ttl { key: b"{scan}existing" }),
             Response::Integer(60)
         );
     }

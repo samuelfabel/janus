@@ -74,20 +74,20 @@ cargo build --release
 
 Janus is a Cargo workspace with one crate per layer. Dependencies point downward only, so the compiler rejects an upper layer leaking into a lower one.
 
-| Crate | Layer | Depends on |
-| --- | --- | --- |
-| `janus-types` | `Command` / `Response` | — |
-| `janus-storage` | `StorageEngine`, Memory / BTree engines, snapshot, WAL | — |
-| `janus-kernel` | Kernel, roles, replication trait / records | `janus-types`, `janus-storage` |
-| `janus-serializer` | `Serializer` + RESP codec | `janus-types` |
-| `janus-protocol` | `Protocol` + RESP and HTTP protocol adapters | `janus-types`, `janus-serializer`, `janus-kernel`, `http` |
-| `janus-transport` | Tokio TCP accept loop + connection instance | `janus-protocol`, `janus-serializer`, `janus-kernel` |
-| `janus-replication` | Replica-wire framing (records + Snapshot + Hello/Sync/Ack), backlog offsets, TCP sink, accept/bootstrap loop, HA authority / health / promote | `janus-kernel`, Tokio |
-| `janus-http3` | Optional HTTP/3 server edge over Quinn | `janus-protocol`, `h3`, `h3-quinn`, `quinn`, `rustls`, Tokio |
-| `janus-capnp-rpc` | Optional Cap'n Proto RPC edge with one Janus capability per TCP connection | `janus-protocol`, `janus-kernel`, `capnp`, `capnp-rpc`, Tokio |
-| `janus-grpc` | Optional bidirectional gRPC session API using Protocol Buffers | `janus-protocol`, `janus-kernel`, `tonic`, `prost`, Tokio |
-| `janus-rest` | Optional HTTP/1.1 REST listener | `janus-protocol`, `janus-kernel`, Hyper, Tokio |
-| `janus` (root) | Composition root (`src/lib.rs`) + CLI binary (`src/main.rs`) | `janus-transport`, `janus-replication`, `janus-http3`, optional `janus-capnp-rpc` / `janus-grpc` / `janus-rest`, `janus-protocol`, `janus-kernel`, `janus-storage` |
+| Crate               | Layer                                                                                                                                         | Depends on                                                                                                                                                         |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `janus-types`       | `Command` / `Response`                                                                                                                        | —                                                                                                                                                                  |
+| `janus-storage`     | `StorageEngine`, Memory / BTree engines, snapshot, WAL                                                                                        | —                                                                                                                                                                  |
+| `janus-kernel`      | Kernel, roles, replication trait / records                                                                                                    | `janus-types`, `janus-storage`                                                                                                                                     |
+| `janus-serializer`  | `Serializer` + RESP codec                                                                                                                     | `janus-types`                                                                                                                                                      |
+| `janus-protocol`    | `Protocol` + RESP and HTTP protocol adapters                                                                                                  | `janus-types`, `janus-serializer`, `janus-kernel`, `http`                                                                                                          |
+| `janus-transport`   | Tokio TCP accept loop + connection instance                                                                                                   | `janus-protocol`, `janus-serializer`, `janus-kernel`                                                                                                               |
+| `janus-replication` | Replica-wire framing (records + Snapshot + Hello/Sync/Ack), backlog offsets, TCP sink, accept/bootstrap loop, HA authority / health / promote | `janus-kernel`, Tokio                                                                                                                                              |
+| `janus-http3`       | Optional HTTP/3 server edge over Quinn                                                                                                        | `janus-protocol`, `h3`, `h3-quinn`, `quinn`, `rustls`, Tokio                                                                                                       |
+| `janus-capnp-rpc`   | Optional Cap'n Proto RPC edge with one Janus capability per TCP connection                                                                    | `janus-protocol`, `janus-kernel`, `capnp`, `capnp-rpc`, Tokio                                                                                                      |
+| `janus-grpc`        | Optional bidirectional gRPC session API using Protocol Buffers                                                                                | `janus-protocol`, `janus-kernel`, `tonic`, `prost`, Tokio                                                                                                          |
+| `janus-rest`        | Optional HTTP/1.1 REST listener                                                                                                               | `janus-protocol`, `janus-kernel`, Hyper, Tokio                                                                                                                     |
+| `janus` (root)      | Composition root (`src/lib.rs`) + CLI binary (`src/main.rs`)                                                                                  | `janus-transport`, `janus-replication`, `janus-http3`, optional `janus-capnp-rpc` / `janus-grpc` / `janus-rest`, `janus-protocol`, `janus-kernel`, `janus-storage` |
 
 `janus-transport`, `janus-replication`, `janus-http3`, `janus-rest`, and the root package depend on Tokio. TCP end-to-end tests live in `tests/e2e.rs` and `tests/replica_wire_e2e.rs`; HTTP/3 loopback coverage lives in `crates/janus-http3/tests/`.
 
@@ -106,21 +106,6 @@ assert_eq!(page.next_offset, 0);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-### Storage key pages
-
-`StorageEngine::keys_page(offset, count)` returns live keys in lexicographic byte order without reading their values. Use offset `0` for the first page, then pass back `next_offset`; it is `0` when there are no more pages. Counts must be from `1` through `1000`; `DEFAULT_KEY_PAGE_COUNT` is `10`. The offset is a numeric `u64`, and pages do not provide a snapshot if keys change between calls.
-
-```rust
-use janus_storage::{MemoryStorageEngine, StorageEngine, DEFAULT_KEY_PAGE_COUNT};
-
-let mut storage = MemoryStorageEngine::new();
-storage.set(b"alpha", b"value");
-let page = storage.keys_page(0, DEFAULT_KEY_PAGE_COUNT)?;
-assert_eq!(page.keys, vec![b"alpha".to_vec()]);
-assert_eq!(page.next_offset, 0);
-# Ok::<(), Box<dyn std::error::Error>>(())
-```
-
 The Kernel exposes the same operation through `Command::Scan { cursor, count }`. It returns `Response::Array([cursor, keys])`, where the cursor is a decimal byte string and keys are an array of opaque byte values; an empty key page is an empty inner array with cursor `0`. Invalid counts return `Response::Error`. SCAN executes immediately inside `MULTI` and leaves the transaction queue unchanged.
 
 ### Storage key pages
@@ -139,6 +124,8 @@ assert_eq!(page.next_offset, 0);
 ```
 
 The Kernel exposes the same operation through `Command::Scan { cursor, count }`. It returns `Response::Array([cursor, keys])`, where the cursor is a decimal byte string and keys are an array of opaque byte values; an empty key page is an empty inner array with cursor `0`. Invalid counts return `Response::Error`. SCAN executes immediately inside `MULTI` and leaves the transaction queue unchanged.
+
+Over RESP, use `SCAN cursor` or `SCAN cursor COUNT count`. The cursor must be a decimal `u64`; COUNT defaults to `10` and accepts values from `1` through `1000`. `MATCH` and `CLUSTER SCAN` are not supported. The response is a two-element array containing the next cursor as a bulk string and the page of keys as an array of bulk strings.
 
 The HTTP/3 endpoint is experimental and opt-in for Rust library callers. `janus-http3::bind` configures a Quinn endpoint with ALPN `h3`, TLS 1.3, and 0-RTT disabled. Pass it with a bound TCP listener to `janus::serve_with_http3` to share one Kernel between RESP and HTTP/3. The supported HTTP routes are `GET`, `PUT`, and `DELETE /keys/{key}`; values are opaque bytes and request bodies are limited to 1 MiB. The command-line server, Docker image, and Compose configuration continue to expose TCP + RESP only.
 

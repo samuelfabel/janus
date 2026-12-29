@@ -1,4 +1,4 @@
-//! RESP2 subset codec for SET / GET / DEL(DELETE) / EXPIRE / TTL / SAVE /
+//! RESP2 subset codec for SET / GET / DEL(DELETE) / EXPIRE / TTL / SCAN / SAVE /
 //! MULTI / EXEC / DISCARD / INFO / TRACES / AUTH / CLUSTER SLOTS / ASKING /
 //! WAIT.
 
@@ -218,6 +218,72 @@ impl Serializer for RespSerializer {
                 };
                 DecodeOutcome::Ok {
                     command: Command::Ttl { key },
+                    consumed: cursor,
+                }
+            }
+            b"SCAN" => {
+                if arg_count != 2 && arg_count != 4 {
+                    return DecodeOutcome::Invalid {
+                        message: "SCAN arity",
+                    };
+                }
+                let cursor_bytes = match read_bulk(input, &mut cursor) {
+                    BulkRead::Ok(value) => value,
+                    BulkRead::Incomplete => return DecodeOutcome::Incomplete,
+                    BulkRead::Invalid => {
+                        return DecodeOutcome::Invalid {
+                            message: "invalid SCAN cursor",
+                        }
+                    }
+                };
+                let Ok(scan_cursor) = parse_u64_decimal(cursor_bytes) else {
+                    return DecodeOutcome::Invalid {
+                        message: "SCAN cursor parse",
+                    };
+                };
+                let count = if arg_count == 2 {
+                    10
+                } else {
+                    let option = match read_bulk(input, &mut cursor) {
+                        BulkRead::Ok(value) => value,
+                        BulkRead::Incomplete => return DecodeOutcome::Incomplete,
+                        BulkRead::Invalid => {
+                            return DecodeOutcome::Invalid {
+                                message: "invalid SCAN COUNT option",
+                            }
+                        }
+                    };
+                    if normalize_verb(option).as_slice() != b"COUNT" {
+                        return DecodeOutcome::Invalid {
+                            message: "SCAN COUNT keyword",
+                        };
+                    }
+                    let count_bytes = match read_bulk(input, &mut cursor) {
+                        BulkRead::Ok(value) => value,
+                        BulkRead::Incomplete => return DecodeOutcome::Incomplete,
+                        BulkRead::Invalid => {
+                            return DecodeOutcome::Invalid {
+                                message: "invalid SCAN COUNT value",
+                            }
+                        }
+                    };
+                    let Ok(count) = parse_u64_decimal(count_bytes) else {
+                        return DecodeOutcome::Invalid {
+                            message: "SCAN COUNT parse",
+                        };
+                    };
+                    if !(1..=1000).contains(&count) {
+                        return DecodeOutcome::Invalid {
+                            message: "SCAN COUNT range",
+                        };
+                    }
+                    count as usize
+                };
+                DecodeOutcome::Ok {
+                    command: Command::Scan {
+                        cursor: scan_cursor,
+                        count,
+                    },
                     consumed: cursor,
                 }
             }
@@ -460,6 +526,11 @@ mod tests {
     const DEL_FIXTURE: &[u8] = b"*2\r\n$3\r\nDEL\r\n$3\r\nkey\r\n";
     const EXPIRE_FIXTURE: &[u8] = b"*3\r\n$6\r\nEXPIRE\r\n$3\r\nkey\r\n$2\r\n10\r\n";
     const TTL_FIXTURE: &[u8] = b"*2\r\n$3\r\nTTL\r\n$3\r\nkey\r\n";
+    const SCAN_DEFAULT_FIXTURE: &[u8] = b"*2\r\n$4\r\nSCAN\r\n$1\r\n7\r\n";
+    const SCAN_COUNT_FIXTURE: &[u8] =
+        b"*4\r\n$4\r\nSCAN\r\n$1\r\n7\r\n$5\r\ncount\r\n$2\r\n25\r\n";
+    const SCAN_MAX_COUNT_FIXTURE: &[u8] =
+        b"*4\r\n$4\r\nSCAN\r\n$1\r\n7\r\n$5\r\nCOUNT\r\n$4\r\n1000\r\n";
     const SAVE_FIXTURE: &[u8] = b"*1\r\n$4\r\nSAVE\r\n";
     const MULTI_FIXTURE: &[u8] = b"*1\r\n$5\r\nMULTI\r\n";
     const EXEC_FIXTURE: &[u8] = b"*1\r\n$4\r\nEXEC\r\n";
@@ -542,6 +613,16 @@ mod tests {
             s.encode(&Response::Array(vec![Response::Empty, Response::Integer(1)])),
             b"*2\r\n+OK\r\n:1\r\n"
         );
+        assert_eq!(
+            s.encode(&Response::Array(vec![
+                Response::Value(Some(b"2".to_vec())),
+                Response::Array(vec![
+                    Response::Value(Some(b"alpha".to_vec())),
+                    Response::Value(Some(b"beta".to_vec())),
+                ]),
+            ])),
+            b"*2\r\n$1\r\n2\r\n*2\r\n$5\r\nalpha\r\n$4\r\nbeta\r\n"
+        );
     }
 
     #[test]
@@ -581,6 +662,98 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn decode_scan_default_and_count_fixtures() {
+        let s = RespSerializer;
+        assert!(matches!(
+            s.decode_one(SCAN_DEFAULT_FIXTURE),
+            DecodeOutcome::Ok {
+                command: Command::Scan { cursor: 7, count: 10 },
+                consumed
+            } if consumed == SCAN_DEFAULT_FIXTURE.len()
+        ));
+        assert!(matches!(
+            s.decode_one(SCAN_COUNT_FIXTURE),
+            DecodeOutcome::Ok {
+                command: Command::Scan { cursor: 7, count: 25 },
+                consumed
+            } if consumed == SCAN_COUNT_FIXTURE.len()
+        ));
+        assert!(matches!(
+            s.decode_one(SCAN_MAX_COUNT_FIXTURE),
+            DecodeOutcome::Ok {
+                command: Command::Scan { cursor: 7, count: 1000 },
+                consumed
+            } if consumed == SCAN_MAX_COUNT_FIXTURE.len()
+        ));
+    }
+
+    #[test]
+    fn scan_invalid_arguments_have_stable_errors() {
+        let s = RespSerializer;
+        for (input, expected) in [
+            (b"*1\r\n$4\r\nSCAN\r\n".as_slice(), "SCAN arity"),
+            (
+                b"*2\r\n$4\r\nSCAN\r\n$1\r\nx\r\n".as_slice(),
+                "SCAN cursor parse",
+            ),
+            (
+                b"*2\r\n$4\r\nSCAN\r\n$20\r\n18446744073709551616\r\n".as_slice(),
+                "SCAN cursor parse",
+            ),
+            (
+                b"*4\r\n$4\r\nSCAN\r\n$1\r\n0\r\n$5\r\nMATCH\r\n$1\r\nx\r\n".as_slice(),
+                "SCAN COUNT keyword",
+            ),
+            (
+                b"*4\r\n$4\r\nSCAN\r\n$1\r\n0\r\n$5\r\nCOUNT\r\n$1\r\n0\r\n".as_slice(),
+                "SCAN COUNT range",
+            ),
+            (
+                b"*4\r\n$4\r\nSCAN\r\n$1\r\n0\r\n$5\r\nCOUNT\r\n$4\r\n1001\r\n".as_slice(),
+                "SCAN COUNT range",
+            ),
+            (
+                b"*4\r\n$4\r\nSCAN\r\n$1\r\n0\r\n$5\r\nCOUNT\r\n$1\r\nx\r\n".as_slice(),
+                "SCAN COUNT parse",
+            ),
+        ] {
+            assert_eq!(
+                s.decode_one(input),
+                DecodeOutcome::Invalid { message: expected }
+            );
+        }
+    }
+
+    #[test]
+    fn scan_round_trip_encodes_multiple_pages() {
+        let s = RespSerializer;
+        let mut kernel = Kernel::new(MemoryStorageEngine::new());
+        for key in [b"alpha".as_slice(), b"beta".as_slice()] {
+            kernel.execute(&Command::Set { key, value: b"v" });
+        }
+
+        let DecodeOutcome::Ok { command, .. } = s.decode_one(
+            b"*4\r\n$4\r\nSCAN\r\n$1\r\n0\r\n$5\r\nCOUNT\r\n$1\r\n1\r\n",
+        ) else {
+            panic!("first SCAN decode");
+        };
+        assert_eq!(
+            s.encode(&kernel.execute(&command)),
+            b"*2\r\n$1\r\n1\r\n*1\r\n$5\r\nalpha\r\n"
+        );
+
+        let DecodeOutcome::Ok { command, .. } = s.decode_one(
+            b"*4\r\n$4\r\nSCAN\r\n$1\r\n1\r\n$5\r\nCOUNT\r\n$1\r\n1\r\n",
+        ) else {
+            panic!("continuation SCAN decode");
+        };
+        assert_eq!(
+            s.encode(&kernel.execute(&command)),
+            b"*2\r\n$1\r\n0\r\n*1\r\n$4\r\nbeta\r\n"
+        );
     }
 
     #[test]

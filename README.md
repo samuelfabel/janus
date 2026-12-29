@@ -81,6 +81,21 @@ Janus is a Cargo workspace with one crate per layer. Dependencies point downward
 
 `janus-transport`, `janus-http3`, and the root package depend on Tokio. TCP end-to-end tests live in `tests/e2e.rs`; HTTP/3 loopback coverage lives in `crates/janus-http3/tests/`.
 
+### Storage key pages
+
+`StorageEngine::keys_page(offset, count)` returns live keys in lexicographic byte order without reading their values. Use offset `0` for the first page, then pass back `next_offset`; it is `0` when there are no more pages. Counts must be from `1` through `1000`; `DEFAULT_KEY_PAGE_COUNT` is `10`. The offset is a numeric `u64`, and pages do not provide a snapshot if keys change between calls.
+
+```rust
+use janus_storage::{MemoryStorageEngine, StorageEngine, DEFAULT_KEY_PAGE_COUNT};
+
+let mut storage = MemoryStorageEngine::new();
+storage.set(b"alpha", b"value");
+let page = storage.keys_page(0, DEFAULT_KEY_PAGE_COUNT)?;
+assert_eq!(page.keys, vec![b"alpha".to_vec()]);
+assert_eq!(page.next_offset, 0);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
 The HTTP/3 endpoint is experimental and opt-in for Rust library callers. `janus-http3::bind` configures a Quinn endpoint with ALPN `h3`, TLS 1.3, and 0-RTT disabled. Pass it with a bound TCP listener to `janus::serve_with_http3` to share one Kernel between RESP and HTTP/3. The supported HTTP routes are `GET`, `PUT`, and `DELETE /keys/{key}`; values are opaque bytes and request bodies are limited to 1 MiB. The command-line server, Docker image, and Compose configuration continue to expose TCP + RESP only.
 
 The optional Cap'n Proto edge uses the Rust `capnp-rpc` Level 1 two-party runtime. Its schema is in `crates/janus-capnp-rpc/schema/janus.capnp`; clients bootstrap a `Janus` capability and invoke `execute` with a supported command. Values and keys remain opaque bytes and all calls reach the same domain Kernel as RESP. The Cap'n Proto listener uses a separate TCP address (default `0.0.0.0:6381`) and does not add TLS.

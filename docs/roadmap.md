@@ -250,6 +250,14 @@ stable.
 - Observability
 - Benchmark suite
 - HTTP/3 transport (QUIC)
+- Distributed platform (multi-node cluster beyond the current replication slice)
+- Client integration libraries for major languages
+- Explorer tool (browse, inspect, and operate on data)
+- Additional storage backends beyond the current pluggable engines
+- Orchestrated deployments beyond Docker Compose (for example, Kubernetes or Helm)
+- Environment simulation mode (dry-run / synthetic ops for test environments)
+- Active cache with queues and consumers for client data-update events
+- Nested key-value cache modality (hash / map under a parent key)
 
 ---
 
@@ -261,4 +269,4 @@ The project is successful when:
 - Every architectural decision is documented.
 - Performance improvements are measurable.
 - New features can be added with minimal coupling.
-- The codebase continues to be an educational reference.
+- Keep the codebase focused on its documented use cases.

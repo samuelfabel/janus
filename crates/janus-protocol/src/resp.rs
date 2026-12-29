@@ -1,14 +1,18 @@
 //! RESP protocol instance: decode → kernel → encode → callback.
 use std::sync::{Arc, Mutex};
 
-use janus_kernel::{is_write, lock_kernel, Kernel, Role};
+use janus_kernel::{
+    is_write, lock_kernel, slot, wait_for_replicas, ERR_SLOT_MIGRATING, ERR_SLOT_NOT_OWNED,
+    ERR_WAIT_IN_MULTI, Kernel, Role,
+};
 use janus_serializer::{DecodeOutcome, Serializer};
 use janus_types::{Command, Response};
 
-use crate::{Protocol, ProtocolError};
+use crate::{AskEndpointMap, Protocol, ProtocolError, SlotEndpointMap};
 
 const ERR_NOAUTH: &str = "NOAUTH Authentication required.";
 const ERR_NOPERM: &str = "NOPERM this connection is read-only";
+const ERR_SLOT_MAP_MISSING: &str = "ERR slot map not configured";
 
 /// RESP protocol instance bound to a kernel and serializer.
 ///
@@ -22,6 +26,16 @@ const ERR_NOPERM: &str = "NOPERM this connection is read-only";
 /// `AUTH` sets the role from the password used; a failed one keeps the current
 /// role. A [`Role::ReadOnly`] connection gets [`ERR_NOPERM`] for write
 /// commands, which never reach the Kernel (so they are not queued in `MULTI`).
+///
+/// When composition injects a [`SlotEndpointMap`], ownership misses become
+/// `-MOVED <slot> <endpoint>` and `CLUSTER SLOTS` returns the configured map.
+/// An optional [`AskEndpointMap`] rewrites migrating-slot domain signals into
+/// `-ASK <slot> <endpoint>`. `ASKING` sets a one-shot per-connection flag so the
+/// next keyed command may hit an IMPORTING slot on this node.
+///
+/// `WAIT` is handled at this edge so the Kernel mutex is released while polling
+/// peer acks. Each connection tracks the last write offset that emitted
+/// replication (`last_write_offset`); when unset, WAIT uses the primary tip.
 pub struct RespProtocol<S>
 where
     S: Serializer,
@@ -29,6 +43,12 @@ where
     kernel: Arc<Mutex<Kernel>>,
     serializer: S,
     role: Option<Role>,
+    slot_map: Option<Arc<Mutex<SlotEndpointMap>>>,
+    ask_map: Option<Arc<Mutex<AskEndpointMap>>>,
+    /// One-shot Redis `ASKING` flag for the next domain command on this connection.
+    asking: bool,
+    /// Offset of the last successful write on this connection that replicated.
+    last_write_offset: Option<u64>,
 }
 
 impl<S> RespProtocol<S>
@@ -46,7 +66,26 @@ where
             kernel,
             serializer,
             role: None,
+            slot_map: None,
+            ask_map: None,
+            asking: false,
+            last_write_offset: None,
         }
+    }
+
+    /// Attach a composition-owned slot→endpoint map (MOVED + CLUSTER SLOTS).
+    ///
+    /// Accepts a shared mutex so the control plane can reassign slots after
+    /// resharding without rebuilding every connection.
+    pub fn with_slot_map(mut self, map: Arc<Mutex<SlotEndpointMap>>) -> Self {
+        self.slot_map = Some(map);
+        self
+    }
+
+    /// Attach ASK destinations for in-flight slot migrations.
+    pub fn with_ask_map(mut self, map: Arc<Mutex<AskEndpointMap>>) -> Self {
+        self.ask_map = Some(map);
+        self
     }
 }
 
@@ -62,23 +101,7 @@ pub fn execute_gated(
     role: &mut Option<Role>,
     command: &Command<'_>,
 ) -> Response {
-    if kernel.auth_required() {
-        match (*role, command) {
-            (None, Command::Auth { .. }) => {}
-            (None, _) => return Response::Error(ERR_NOAUTH.to_string()),
-            (Some(Role::ReadOnly), cmd) if is_write(cmd) => {
-                return Response::Error(ERR_NOPERM.to_string());
-            }
-            _ => {}
-        }
-    }
-    let response = kernel.execute(command);
-    if let Command::Auth { password } = command {
-        if response == Response::Empty {
-            *role = kernel.role_for(password);
-        }
-    }
-    response
+    execute_gated_asking(kernel, role, command, false)
 }
 
 impl<S> Protocol for RespProtocol<S>
@@ -106,10 +129,7 @@ where
             match self.serializer.decode_one(&buffer[offset..]) {
                 DecodeOutcome::Incomplete => return Ok(offset),
                 DecodeOutcome::Ok { command, consumed } => {
-                    let response = {
-                        let mut kernel = lock_kernel(&self.kernel);
-                        execute_gated(&mut kernel, &mut self.role, &command)
-                    };
+                    let response = self.dispatch(&command);
                     let encoded = self.serializer.encode(&response);
                     callback(&encoded);
                     offset += consumed;
@@ -127,13 +147,195 @@ where
     }
 }
 
+impl<S> RespProtocol<S>
+where
+    S: Serializer,
+{
+    fn dispatch(&mut self, command: &Command<'_>) -> Response {
+        if matches!(command, Command::ClusterSlots) {
+            return self.cluster_slots();
+        }
+        if matches!(command, Command::Asking) {
+            return self.handle_asking();
+        }
+        if let Command::Wait {
+            numreplicas,
+            timeout_ms,
+        } = command
+        {
+            return self.handle_wait(*numreplicas, *timeout_ms);
+        }
+        let asking = self.asking;
+        self.asking = false;
+        let tip_before = {
+            let kernel = lock_kernel(&self.kernel);
+            kernel.tip_offset()
+        };
+        let response = {
+            let mut kernel = lock_kernel(&self.kernel);
+            execute_gated_asking(&mut kernel, &mut self.role, command, asking)
+        };
+        let tip_after = {
+            let kernel = lock_kernel(&self.kernel);
+            kernel.tip_offset()
+        };
+        if tip_after > tip_before {
+            self.last_write_offset = Some(tip_after);
+        }
+        rewrite_redirects(
+            command,
+            response,
+            self.slot_map.as_deref(),
+            self.ask_map.as_deref(),
+        )
+    }
+
+    fn handle_wait(&mut self, numreplicas: u64, timeout_ms: u64) -> Response {
+        let (in_multi, progress, tip) = {
+            let kernel = lock_kernel(&self.kernel);
+            if kernel.auth_required() && self.role.is_none() {
+                return Response::Error(ERR_NOAUTH.to_string());
+            }
+            (
+                kernel.in_multi(),
+                kernel.replication_progress(),
+                kernel.tip_offset(),
+            )
+        };
+        if in_multi {
+            return Response::Error(ERR_WAIT_IN_MULTI.to_string());
+        }
+        let target = self.last_write_offset.unwrap_or(tip);
+        Response::Integer(wait_for_replicas(
+            progress.as_ref(),
+            numreplicas,
+            timeout_ms,
+            target,
+        ))
+    }
+
+    fn handle_asking(&mut self) -> Response {
+        {
+            let kernel = lock_kernel(&self.kernel);
+            if kernel.auth_required() && self.role.is_none() {
+                return Response::Error(ERR_NOAUTH.to_string());
+            }
+        }
+        self.asking = true;
+        Response::Empty
+    }
+
+    fn cluster_slots(&mut self) -> Response {
+        {
+            let kernel = lock_kernel(&self.kernel);
+            if kernel.auth_required() && self.role.is_none() {
+                return Response::Error(ERR_NOAUTH.to_string());
+            }
+        }
+        match self.slot_map.as_ref() {
+            Some(map) => map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cluster_slots_response(),
+            None => Response::Error(ERR_SLOT_MAP_MISSING.to_string()),
+        }
+    }
+}
+
+/// Run `command` on the locked kernel with optional one-shot IMPORTING access.
+pub fn execute_gated_asking(
+    kernel: &mut Kernel,
+    role: &mut Option<Role>,
+    command: &Command<'_>,
+    asking: bool,
+) -> Response {
+    if kernel.auth_required() {
+        match (*role, command) {
+            (None, Command::Auth { .. }) => {}
+            (None, _) => return Response::Error(ERR_NOAUTH.to_string()),
+            (Some(Role::ReadOnly), cmd) if is_write(cmd) => {
+                return Response::Error(ERR_NOPERM.to_string());
+            }
+            _ => {}
+        }
+    }
+    let response = if asking {
+        kernel.execute_asking(command)
+    } else {
+        kernel.execute(command)
+    };
+    if let Command::Auth { password } = command {
+        if response == Response::Empty {
+            *role = kernel.role_for(password);
+        }
+    }
+    response
+}
+
+/// Translate domain slot misses into Redis `-MOVED` / `-ASK` when maps are present.
+fn rewrite_redirects(
+    command: &Command<'_>,
+    response: Response,
+    slot_map: Option<&Mutex<SlotEndpointMap>>,
+    ask_map: Option<&Mutex<AskEndpointMap>>,
+) -> Response {
+    match response {
+        Response::Error(msg) if msg == ERR_SLOT_MIGRATING => {
+            let Some(key) = command_key(command) else {
+                return Response::Error(msg);
+            };
+            let key_slot = slot(key);
+            let endpoint = ask_map.and_then(|m| {
+                m.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .endpoint_for_slot(key_slot)
+                    .map(str::to_string)
+            });
+            match endpoint {
+                Some(endpoint) => Response::Error(format!("ASK {key_slot} {endpoint}")),
+                None => Response::Error(msg),
+            }
+        }
+        Response::Error(msg) if msg == ERR_SLOT_NOT_OWNED => {
+            let Some(map) = slot_map else {
+                return Response::Error(msg);
+            };
+            let Some(key) = command_key(command) else {
+                return Response::Error(msg);
+            };
+            let key_slot = slot(key);
+            let endpoint = map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .endpoint_for_slot(key_slot)
+                .map(str::to_string);
+            match endpoint {
+                Some(endpoint) => Response::Error(format!("MOVED {key_slot} {endpoint}")),
+                None => Response::Error(msg),
+            }
+        }
+        other => other,
+    }
+}
+
+fn command_key<'a>(command: &Command<'a>) -> Option<&'a [u8]> {
+    match command {
+        Command::Set { key, .. }
+        | Command::Get { key }
+        | Command::Delete { key }
+        | Command::Expire { key, .. }
+        | Command::Ttl { key } => Some(*key),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Arc, Barrier, Mutex};
     use std::thread;
 
-    use janus_kernel::Kernel;
+    use janus_kernel::{Kernel, SlotOwnership};
     use janus_serializer::RespSerializer;
     use janus_storage::memory::MemoryStorageEngine;
 
@@ -563,5 +765,171 @@ mod tests {
         let traces = String::from_utf8(traces).unwrap();
         assert!(!traces.contains("SET"), "unexpected TRACES: {traces}");
         assert!(!traces.contains("DEL"), "unexpected TRACES: {traces}");
+    }
+
+    const CLUSTER_SLOTS: &[u8] = b"*2\r\n$7\r\nCLUSTER\r\n$5\r\nSLOTS\r\n";
+    const GET_FOO: &[u8] = b"*2\r\n$3\r\nGET\r\n$3\r\nfoo\r\n";
+    const SET_FOO: &[u8] = b"*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$1\r\n1\r\n";
+    const SET_USER_A: &[u8] = b"*3\r\n$3\r\nSET\r\n$7\r\n{user}a\r\n$1\r\n1\r\n";
+    const SET_USER_B: &[u8] = b"*3\r\n$3\r\nSET\r\n$7\r\n{user}b\r\n$1\r\n2\r\n";
+    const SET_BAR: &[u8] = b"*3\r\n$3\r\nSET\r\n$3\r\nbar\r\n$1\r\n2\r\n";
+
+    fn sharded_protocol() -> RespProtocol<RespSerializer> {
+        // foo → 12182, bar → 5061; only own bar's slot locally.
+        let bar_slot = janus_kernel::slot(b"bar");
+        let kernel = Kernel::new(MemoryStorageEngine::new())
+            .with_owned_slots(SlotOwnership::from_slots([bar_slot]));
+        let map = Arc::new(Mutex::new(SlotEndpointMap::from_ranges([
+            (0u16, 8191, "127.0.0.1:7000"),
+            (8192, 16383, "127.0.0.1:7001"),
+        ])));
+        RespProtocol::new(kernel, RespSerializer).with_slot_map(map)
+    }
+
+    #[test]
+    fn remote_slot_becomes_moved_with_endpoint() {
+        let mut p = sharded_protocol();
+        let out = run(&mut p, GET_FOO);
+        assert_eq!(out, vec![b"-MOVED 12182 127.0.0.1:7001\r\n".to_vec()]);
+    }
+
+    #[test]
+    fn owned_slot_succeeds() {
+        let mut p = sharded_protocol();
+        assert_eq!(run(&mut p, SET_BAR), vec![b"+OK\r\n".to_vec()]);
+    }
+
+    #[test]
+    fn cluster_slots_returns_configured_map() {
+        let mut p = sharded_protocol();
+        let encoded = run(&mut p, CLUSTER_SLOTS).concat();
+        let body = String::from_utf8_lossy(&encoded);
+        assert!(body.starts_with("*2\r\n"), "got {body:?}");
+        assert!(body.contains("127.0.0.1"));
+        assert!(body.contains(":7000\r\n") || body.contains("7000"));
+        assert!(body.contains("7001"));
+    }
+
+    #[test]
+    fn cluster_slots_without_map_errors() {
+        let mut p = protocol();
+        assert_eq!(
+            run(&mut p, CLUSTER_SLOTS),
+            vec![b"-ERR slot map not configured\r\n".to_vec()]
+        );
+    }
+
+    #[test]
+    fn cross_slot_multi_is_stable_resp_error() {
+        let mut p = protocol();
+        assert_eq!(run(&mut p, MULTI), vec![b"+OK\r\n".to_vec()]);
+        assert_eq!(run(&mut p, SET_FOO), vec![b"+QUEUED\r\n".to_vec()]);
+        assert_eq!(run(&mut p, SET_BAR), vec![b"+QUEUED\r\n".to_vec()]);
+        assert_eq!(
+            run(&mut p, EXEC),
+            vec![b"-CROSSSLOT Keys in request don't hash to the same slot\r\n".to_vec()]
+        );
+    }
+
+    #[test]
+    fn same_slot_hash_tags_succeed_over_resp() {
+        let mut p = protocol();
+        assert_eq!(run(&mut p, MULTI), vec![b"+OK\r\n".to_vec()]);
+        assert_eq!(run(&mut p, SET_USER_A), vec![b"+QUEUED\r\n".to_vec()]);
+        assert_eq!(run(&mut p, SET_USER_B), vec![b"+QUEUED\r\n".to_vec()]);
+        assert_eq!(
+            run(&mut p, EXEC),
+            vec![b"*2\r\n+OK\r\n+OK\r\n".to_vec()]
+        );
+    }
+
+    const ASKING: &[u8] = b"*1\r\n$6\r\nASKING\r\n";
+
+    #[test]
+    fn migrating_missing_key_becomes_ask() {
+        let foo_slot = janus_kernel::slot(b"foo");
+        let mut source_kernel = Kernel::new(MemoryStorageEngine::new())
+            .with_owned_slots(SlotOwnership::from_slots([foo_slot]));
+        source_kernel.begin_migrating(foo_slot);
+        let map = Arc::new(Mutex::new(SlotEndpointMap::from_ranges([(
+            0u16,
+            16383,
+            "127.0.0.1:7000",
+        )])));
+        let ask = Arc::new(Mutex::new(AskEndpointMap::from_slots([(
+            foo_slot,
+            "127.0.0.1:7001",
+        )])));
+        let mut p = RespProtocol::new(source_kernel, RespSerializer)
+            .with_slot_map(map)
+            .with_ask_map(ask);
+        let out = run(&mut p, GET_FOO);
+        assert_eq!(
+            out,
+            vec![format!("-ASK {foo_slot} 127.0.0.1:7001\r\n").into_bytes()]
+        );
+    }
+
+    #[test]
+    fn asking_allows_one_importing_query_then_moved_without() {
+        use crate::AskEndpointMap;
+
+        let foo_slot = janus_kernel::slot(b"foo");
+        let mut source_kernel = Kernel::new(MemoryStorageEngine::new())
+            .with_owned_slots(SlotOwnership::from_slots([foo_slot]));
+        assert_eq!(
+            source_kernel.execute(&janus_types::Command::Set {
+                key: b"foo",
+                value: b"v",
+            }),
+            janus_types::Response::Empty
+        );
+        source_kernel.begin_migrating(foo_slot);
+
+        let mut dest_kernel =
+            Kernel::new(MemoryStorageEngine::new()).with_owned_slots(SlotOwnership::from_slots([]));
+        dest_kernel.begin_importing(foo_slot);
+        let entries = source_kernel.export_slot(foo_slot);
+        dest_kernel.import_slot_entries(&entries);
+
+        let map = Arc::new(Mutex::new(SlotEndpointMap::from_ranges([(
+            0u16,
+            16383,
+            "127.0.0.1:7000",
+        )])));
+        let ask = Arc::new(Mutex::new(AskEndpointMap::from_slots([(
+            foo_slot,
+            "127.0.0.1:7001",
+        )])));
+
+        let source_shared = Arc::new(Mutex::new(source_kernel));
+        let dest_shared = Arc::new(Mutex::new(dest_kernel));
+        let mut source = RespProtocol::shared(Arc::clone(&source_shared), RespSerializer)
+            .with_slot_map(Arc::clone(&map))
+            .with_ask_map(Arc::clone(&ask));
+        let mut dest = RespProtocol::shared(Arc::clone(&dest_shared), RespSerializer)
+            .with_slot_map(Arc::clone(&map))
+            .with_ask_map(ask);
+
+        assert_eq!(run(&mut dest, ASKING), vec![b"+OK\r\n".to_vec()]);
+        assert_eq!(run(&mut dest, GET_FOO), vec![b"$1\r\nv\r\n".to_vec()]);
+        // Without a fresh ASKING, IMPORTING slot stays a stable MOVED to the map owner.
+        assert_eq!(
+            run(&mut dest, GET_FOO),
+            vec![format!("-MOVED {foo_slot} 127.0.0.1:7000\r\n").into_bytes()]
+        );
+
+        {
+            let mut sk = lock_kernel(&source_shared);
+            let mut dk = lock_kernel(&dest_shared);
+            sk.finish_migrate_source(foo_slot);
+            dk.finish_migrate_destination(foo_slot);
+            map.lock().unwrap().assign_slot(foo_slot, "127.0.0.1:7001");
+        }
+        assert_eq!(run(&mut dest, GET_FOO), vec![b"$1\r\nv\r\n".to_vec()]);
+        assert_eq!(
+            run(&mut source, GET_FOO),
+            vec![format!("-MOVED {foo_slot} 127.0.0.1:7001\r\n").into_bytes()]
+        );
     }
 }

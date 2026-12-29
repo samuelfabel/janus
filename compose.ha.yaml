@@ -1,0 +1,31 @@
+x-janus-image: &janus-image
+  build:
+    context: .
+    args:
+      JANUS_FEATURES: ${JANUS_FEATURES:-}
+  image: janus:ha
+
+services:
+  primary:
+    <<: *janus-image
+    environment:
+      JANUS_BIND: 0.0.0.0:6380
+      JANUS_ROLE: primary
+      JANUS_REPLICA_PEER: replica:6381
+    ports:
+      - "${JANUS_HA_PRIMARY_PORT:-6380}:6380"
+    depends_on:
+      - replica
+    restart: unless-stopped
+
+  replica:
+    <<: *janus-image
+    environment:
+      JANUS_BIND: 0.0.0.0:6380
+      JANUS_ROLE: replica
+      JANUS_REPLICA_BIND: 0.0.0.0:6381
+    expose:
+      - "6381"
+    ports:
+      - "${JANUS_HA_REPLICA_PORT:-6382}:6380"
+    restart: unless-stopped

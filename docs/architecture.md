@@ -55,6 +55,15 @@ the default; the CLI can select Cap'n Proto alone or both protocols on
 separate listeners. The schema compiler is required only when the feature is
 enabled during a build.
 
+The optional `janus-grpc` crate exposes the command surface as a bidirectional
+gRPC session over HTTP/2. Each stream owns its authentication role and routes
+commands through the same shared Kernel. The CLI can bind gRPC alone, with
+RESP, or with the other protocol listeners.
+
+The optional `janus-rest` crate serves the HTTP route adapter over HTTP/1.1.
+It maps the key, TTL, persistence, transaction, metrics, tracing, and
+authentication operations to REST routes and uses the shared Kernel.
+
 Examples:
 
 - RESP parser
@@ -172,21 +181,28 @@ flowchart TD
 | --- | --- | --- |
 | `janus-types` | Domain `Command` and `Response` | — |
 | `janus-storage` | `StorageEngine` trait, Memory and BTree engines, clock, snapshot codec and store, WAL | — |
-| `janus-kernel` | Command execution, transactions, metrics, traces, authentication and roles, replication sinks | `janus-types`, `janus-storage` |
+| `janus-kernel` | Command execution, transactions, metrics, traces, authentication and roles, replication trait / records | `janus-types`, `janus-storage` |
 | `janus-serializer` | `Serializer` trait and RESP codec | `janus-types` |
 | `janus-protocol` | `Protocol` trait, RESP instance, and HTTP key/value adapter | `janus-types`, `janus-serializer`, `janus-kernel`, `http` |
 | `janus-transport` | Tokio TCP accept loop and connection instance; receives an already composed `Arc<Mutex<Kernel>>` | `janus-protocol`, `janus-serializer`, `janus-kernel` |
+| `janus-replication` | Length-prefixed replica-wire framing (records + Snapshot), primary `TcpReplicationSink`, replica accept/bootstrap/apply loop, config authority + health probe + promote supervisor | `janus-kernel`, Tokio |
 | `janus-http3` | Optional HTTP/3 server edge over caller-configured Quinn endpoint | `janus-protocol`, `h3`, `h3-quinn`, `quinn`, `rustls`, Tokio |
 | `janus-capnp-rpc` | Optional Cap'n Proto RPC edge with one root capability per TCP connection | `janus-protocol`, `janus-kernel`, `capnp`, `capnp-rpc`, Tokio |
-| `janus` | Composition root (`build_storage`, `build_kernel`, `listen`, `serve`, `serve_with_http3`, optional Cap'n Proto composition) and CLI binary | `janus-transport`, `janus-http3`, optional `janus-capnp-rpc`, `janus-protocol`, `janus-kernel`, `janus-storage`, Tokio |
+| `janus-grpc` | Optional bidirectional gRPC session edge using Protocol Buffers | `janus-protocol`, `janus-kernel`, `tonic`, `prost`, Tokio |
+| `janus-rest` | Optional HTTP/1.1 REST listener | `janus-protocol`, `janus-kernel`, Hyper, Tokio |
+| `janus` | Composition root (`build_storage`, `build_kernel`, primary/replica listen helpers, `serve_with_http3`, optional RPC/REST compositions) and CLI binary | `janus-transport`, `janus-replication`, `janus-http3`, optional `janus-capnp-rpc` / `janus-grpc` / `janus-rest`, `janus-protocol`, `janus-kernel`, `janus-storage`, Tokio |
 
 Rules:
 
 - Lower crates never depend on upper crates; `janus-types` and `janus-storage` have no internal dependencies.
 - The transport never sees storage, snapshots or the WAL; persistence is wired only in the composition root.
-- `janus-transport`, `janus-http3` and the root package depend on Tokio. Kernel, protocol and serializer stay synchronous.
-- HTTP/3 remains an opt-in library edge; the command-line composition continues to use TCP + RESP.
+- The replica wire is a dedicated TCP channel: it does not reuse client RESP, Cap'n Proto RPC, or the WAL file format.
+- `janus-transport`, `janus-replication`, `janus-http3` and the root package depend on Tokio. Kernel, protocol and serializer stay synchronous.
+- HTTP/3 remains an opt-in library edge; RESP remains the default CLI mode.
 - Cap'n Proto RPC remains optional; RESP is the default mode, while `capnp` and `both` use a dedicated TCP listener and the same Kernel.
+- gRPC remains optional; RESP is the default mode, while `grpc`, `resp+grpc`, and `all` use a dedicated gRPC listener and the same Kernel.
+- REST remains optional; RESP is the default mode, while `rest`, `resp+rest`, and `all` use a dedicated HTTP/1.1 listener and the same Kernel.
+- Primary / replica roles are composition-root concerns (`--role`, `--replica-bind`, `--replica-peer`); omitting them keeps the single-node default.
 - Tests that need an upper layer use dev-dependencies (for example, serializer tests that drive the Kernel), which do not change the production graph.
 
 # Modularity
@@ -211,20 +227,65 @@ flowchart TD
 
 No subsystem should require modifications in unrelated modules.
 
+# Replica wire
+
+When `--role primary` is set, the composition root attaches a
+`ReconnectingTcpReplicationSink` that dials `--replica-peer`, completes a Hello /
+Sync handshake, and either **PARTIAL**-streams backlog records or runs a **FULL**
+sync handoff (`Kernel::bootstrap_replica`: domain snapshot bytes from
+`export_snapshot`, framed as a Snapshot message) before streaming further
+`ReplicationRecord` values. After channel loss the **primary redials** with limited
+backoff (the replica only accepts). When `--role replica` is set, a second Tokio
+listener on `--replica-bind` accepts that channel, announces
+`(replication_epoch, offset)`, imports a snapshot when Sync says FULL, and applies
+catch-up records through `apply_replication_record` while Acking progress. The
+Kernel stays network-blind: it calls `ReplicationSink::send_snapshot` / `replicate`
+without knowing TCP. Framing decode errors, invalid snapshots (refused before import),
+or apply errors close the replica session; a failed send on the primary surfaces as
+`ERR replication failed` without rolling back the local write (unless a reconnecting
+sink recovers mid-call).
+
+**Bootstrap vs local SAVE:** full sync reuses the `JANUSNAP` codec as a wire payload.
+It does not require a shared filesystem or reading the operator’s `--dbfile` SAVE path.
+
+**Backlog / offset:** the primary keeps a limited in-memory backlog (default 1024
+records) with monotonic offsets per `replication_epoch`. Promotion increments the
+epoch and clears the backlog. The replica wire is not Redis `PSYNC`. See
+[ops-ha.md](ops-ha.md).
+
+**Client `WAIT`:** RESP `WAIT numreplicas timeout_ms` polls injected peer Ack
+progress (Kernel stays socket-blind). The protocol edge releases the Kernel
+mutex while waiting so other connections stay responsive. Semi-sync only — not
+Raft / quorum. See [ops-ha.md](ops-ha.md).
+
+**Single-shard HA:** a control-plane supervisor (in-process or ops harness) probes the
+primary endpoint, promotes a replica by stopping stream apply, enabling client writes,
+bumping the replication epoch, and publishing the new RESP endpoint via
+`ConfigAuthority`. The Kernel does not run Raft, gossip, or Sentinel. See
+[ops-ha.md](ops-ha.md).
+
+**Domain slots:** the Kernel maps keys to Redis Cluster slots (`CRC16` mod 16384
+with `{hash tags}`) and may restrict local ownership via composition. Keys
+outside the owned set fail with a stable domain error that carries **no**
+host:port. MULTI/EXEC rejects cross-slot key sets.
+
+**Client redirects (subset):** composition may inject a `SlotEndpointMap` on the
+RESP protocol instance. Ownership misses become `-MOVED <slot> <host:port>`;
+`CLUSTER SLOTS` advertises the map. Cross-slot failures encode as stable RESP
+errors. Control-plane resharding marks Kernel slots MIGRATING / IMPORTING
+(domain only); the RESP edge emits `-ASK` / honors `ASKING` via an
+`AskEndpointMap`. Key transfer uses a filtered snapshot export — see
+[cluster-client.md](cluster-client.md). Gossip and transparent proxying remain
+out of scope.
+
 # Future Architecture
 
 Future versions may introduce additional layers.
 
 Examples:
 
-- Replication
-- Cluster management
-- Transactions
-- Metrics
-- Tracing
 - Plugin system
 - Security
-- Authentication
 
 These components should integrate with existing abstractions instead of changing the kernel.
 

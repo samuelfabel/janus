@@ -146,7 +146,7 @@ fn read_command(reader: janus_capnp::command::Reader<'_>) -> capnp::Result<Owned
 }
 
 fn write_response(
-    mut builder: &mut janus_capnp::response::Builder<'_>,
+    builder: &mut janus_capnp::response::Builder<'_>,
     response: &Response,
 ) -> capnp::Result<()> {
     match response {

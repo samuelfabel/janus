@@ -16,6 +16,8 @@ pub enum Command<'a> {
     Expire { key: &'a [u8], seconds: u64 },
     /// Query remaining TTL for `key`.
     Ttl { key: &'a [u8] },
+    /// Return an ordered page of keys starting at the numeric `cursor` offset.
+    Scan { cursor: u64, count: usize },
     /// Synchronously persist the current store to the configured dbfile.
     Save,
     /// Enter transaction mode (subsequent commands are queued until Exec/Discard).

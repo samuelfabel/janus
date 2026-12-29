@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use janus_storage::{
-    engine::{StorageEngine, Ttl},
+    engine::{KeyPageError, StorageEngine, Ttl, MAX_KEY_PAGE_COUNT},
     snapshot,
     store::SnapshotStore,
     wal::{WalRecord, WalWriter, unix_now_secs},
@@ -62,8 +62,12 @@ impl QueuedCommand {
             Command::Save => QueuedCommand::Save,
             Command::Info => QueuedCommand::Info,
             Command::Traces => QueuedCommand::Traces,
-            Command::Multi | Command::Exec | Command::Discard | Command::Auth { .. } => {
-                unreachable!("transaction control and AUTH are not queued")
+            Command::Multi
+            | Command::Exec
+            | Command::Discard
+            | Command::Auth { .. }
+            | Command::Scan { .. } => {
+                unreachable!("transaction control, AUTH, and SCAN are not queued")
             }
         }
     }
@@ -76,6 +80,7 @@ fn command_span_name(command: &Command<'_>) -> &'static str {
         Command::Delete { .. } => "DELETE",
         Command::Expire { .. } => "EXPIRE",
         Command::Ttl { .. } => "TTL",
+        Command::Scan { .. } => "SCAN",
         Command::Save => "SAVE",
         Command::Multi => "MULTI",
         Command::Exec => "EXEC",
@@ -105,6 +110,7 @@ pub fn is_write(command: &Command<'_>) -> bool {
         }
         Command::Get { .. }
         | Command::Ttl { .. }
+        | Command::Scan { .. }
         | Command::Info
         | Command::Traces
         | Command::Multi
@@ -381,6 +387,8 @@ impl Kernel {
                 self.record_span("AUTH");
                 Response::Error(ERR_AUTH_IN_MULTI.to_string())
             }
+            // SCAN is an immediate read and must leave the transaction queue untouched.
+            Command::Scan { .. } => self.execute_immediate(command),
             other if self.in_multi => {
                 // Queued commands do not bump total_commands until Exec applies them.
                 self.multi_queue.push(QueuedCommand::from_command(other));
@@ -490,6 +498,23 @@ impl Kernel {
                     Ttl::Remaining(d) => d.as_secs() as i64,
                 };
                 Response::Integer(code)
+            }
+            Command::Scan { cursor, count } => {
+                if !(1..=MAX_KEY_PAGE_COUNT).contains(count) {
+                    return Response::Error(KeyPageError { count: *count }.to_string());
+                }
+                match self.storage.keys_page(*cursor, *count) {
+                    Ok(page) => Response::Array(vec![
+                        Response::Value(Some(page.next_offset.to_string().into_bytes())),
+                        Response::Array(
+                            page.keys
+                                .into_iter()
+                                .map(|key| Response::Value(Some(key)))
+                                .collect(),
+                        ),
+                    ]),
+                    Err(error) => Response::Error(error.to_string()),
+                }
             }
             Command::Save => self.save(),
             Command::Info => Response::Value(Some(self.format_info())),
@@ -666,6 +691,134 @@ mod tests {
         assert_eq!(
             kernel.execute(&Command::Get { key: KEY }),
             Response::Value(None)
+        );
+    }
+
+    #[test]
+    fn scan_returns_ordered_pages_with_decimal_cursor() {
+        let mut kernel = Kernel::new(MemoryStorageEngine::new());
+        for key in [b"c".as_slice(), b"a".as_slice(), b"b".as_slice()] {
+            kernel.execute(&Command::Set { key, value: b"v" });
+        }
+
+        assert_eq!(
+            kernel.execute(&Command::Scan {
+                cursor: 0,
+                count: 2,
+            }),
+            Response::Array(vec![
+                Response::Value(Some(b"2".to_vec())),
+                Response::Array(vec![
+                    Response::Value(Some(b"a".to_vec())),
+                    Response::Value(Some(b"b".to_vec())),
+                ]),
+            ])
+        );
+        assert_eq!(
+            kernel.execute(&Command::Scan {
+                cursor: 2,
+                count: 2,
+            }),
+            Response::Array(vec![
+                Response::Value(Some(b"0".to_vec())),
+                Response::Array(vec![Response::Value(Some(b"c".to_vec()))]),
+            ])
+        );
+    }
+
+    #[test]
+    fn scan_empty_and_past_end_pages_have_zero_cursor() {
+        let mut kernel = Kernel::new(MemoryStorageEngine::new());
+        let empty_page = Response::Array(vec![
+            Response::Value(Some(b"0".to_vec())),
+            Response::Array(Vec::new()),
+        ]);
+        assert_eq!(
+            kernel.execute(&Command::Scan {
+                cursor: 0,
+                count: 10,
+            }),
+            empty_page
+        );
+
+        kernel.execute(&Command::Set {
+            key: b"only",
+            value: b"value",
+        });
+        assert_eq!(
+            kernel.execute(&Command::Scan {
+                cursor: u64::MAX,
+                count: 10,
+            }),
+            empty_page
+        );
+    }
+
+    #[test]
+    fn scan_rejects_count_outside_supported_range() {
+        let mut kernel = Kernel::new(MemoryStorageEngine::new());
+        assert_eq!(
+            kernel.execute(&Command::Scan {
+                cursor: 0,
+                count: 0,
+            }),
+            Response::Error("key page count must be between 1 and 1000 (got 0)".into())
+        );
+        assert_eq!(
+            kernel.execute(&Command::Scan {
+                cursor: 0,
+                count: 1001,
+            }),
+            Response::Error("key page count must be between 1 and 1000 (got 1001)".into())
+        );
+    }
+
+    #[test]
+    fn scan_does_not_change_values_ttls_or_transaction_queue() {
+        let (mut kernel, _) = kernel_with_fake_clock();
+        kernel.execute(&Command::Set {
+            key: b"existing",
+            value: b"value",
+        });
+        kernel.execute(&Command::Expire {
+            key: b"existing",
+            seconds: 60,
+        });
+        assert_eq!(kernel.execute(&Command::Multi), Response::Empty);
+        assert_eq!(
+            kernel.execute(&Command::Set {
+                key: b"queued",
+                value: b"later",
+            }),
+            Response::Queued
+        );
+
+        let scan = kernel.execute(&Command::Scan {
+            cursor: 0,
+            count: 10,
+        });
+        assert_eq!(
+            scan,
+            Response::Array(vec![
+                Response::Value(Some(b"0".to_vec())),
+                Response::Array(vec![Response::Value(Some(b"existing".to_vec()))]),
+            ])
+        );
+        assert!(!is_write(&Command::Scan {
+            cursor: 0,
+            count: 10,
+        }));
+        assert_eq!(
+            kernel.execute(&Command::Get { key: b"existing" }),
+            Response::Queued
+        );
+        assert_eq!(
+            kernel.execute(&Command::Exec),
+            Response::Array(vec![Response::Empty, Response::Value(Some(b"value".to_vec()))])
+        );
+        assert_eq!(
+            kernel.execute(&Command::Ttl { key: b"existing" }),
+            Response::Integer(60)
         );
     }
 

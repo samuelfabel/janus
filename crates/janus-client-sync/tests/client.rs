@@ -5,7 +5,7 @@ use std::{
     thread,
 };
 
-use janus_client_sync::{Client, Error};
+use janus_client_sync::{Client, Error, RespValue};
 use janus_kernel::Kernel;
 use janus_storage::memory::MemoryStorageEngine;
 use tokio::net::TcpListener;
@@ -61,6 +61,78 @@ async fn client_preserves_server_errors_as_a_separate_error_kind() {
     server.abort();
 
     assert!(matches!(error, Error::Server(message) if message.starts_with(b"NOAUTH")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_and_transaction_commands_share_connection_and_exec_keeps_server_order() {
+    let kernel = Kernel::new(MemoryStorageEngine::new())
+        .with_requirepass("full")
+        .with_readonly_pass("reader");
+    let (endpoint, server) = start_server(kernel).await;
+    let results = thread::spawn(move || {
+        let mut client = Client::connect(endpoint.as_str()).expect("connect client");
+        let failed_auth = client.auth(b"do-not-log-this-password").unwrap_err();
+        assert!(matches!(failed_auth, Error::Server(_)));
+        assert!(!format!("{failed_auth:?}").contains("do-not-log-this-password"));
+        client.auth(b"full").expect("AUTH");
+
+        client.multi().expect("MULTI");
+        client
+            .queue_set(b"transaction-key", b"binary\0value")
+            .expect("queue SET");
+        assert!(matches!(
+            client.get(b"transaction-key"),
+            Err(Error::State(_))
+        ));
+        client.queue_get(b"transaction-key").expect("queue GET");
+        client.queue_ttl(b"transaction-key").expect("queue TTL");
+        let results = client.exec().expect("EXEC");
+        assert_eq!(
+            results,
+            vec![
+                RespValue::Simple(b"OK".to_vec()),
+                RespValue::Bulk(Some(b"binary\0value".to_vec())),
+                RespValue::Integer(-1),
+            ]
+        );
+
+        client.multi().expect("MULTI before DISCARD");
+        client
+            .queue_set(b"discarded-key", b"value")
+            .expect("queue SET before DISCARD");
+        client.discard().expect("DISCARD");
+        assert_eq!(
+            client.get(b"discarded-key").expect("GET after DISCARD"),
+            None
+        );
+        results
+    })
+    .join()
+    .expect("client thread");
+    server.abort();
+
+    assert_eq!(results.len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readonly_role_errors_are_reported_for_transaction_writes() {
+    let kernel = Kernel::new(MemoryStorageEngine::new())
+        .with_requirepass("full")
+        .with_readonly_pass("reader");
+    let (endpoint, server) = start_server(kernel).await;
+    let error = thread::spawn(move || {
+        let mut client = Client::connect(endpoint.as_str()).expect("connect client");
+        client.auth(b"reader").expect("AUTH read-only");
+        client.multi().expect("MULTI read-only");
+        client
+            .queue_set(b"readonly-key", b"value")
+            .expect_err("read-only transaction SET should fail")
+    })
+    .join()
+    .expect("client thread");
+    server.abort();
+
+    assert!(matches!(error, Error::Server(message) if message.starts_with(b"NOPERM")));
 }
 
 #[test]

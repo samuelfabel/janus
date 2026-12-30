@@ -598,6 +598,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "janus-client-sync"
+version = "0.1.0"
+dependencies = [
+ "janus-kernel",
+ "janus-storage",
+ "janus-transport",
+ "tokio",
+]
+
+[[package]]
 name = "janus-grpc"
 version = "0.1.0"
 dependencies = [

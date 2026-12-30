@@ -199,7 +199,7 @@ cargo run --release --bin janus-explorer -- --endpoint 127.0.0.1:6380
 JANUS_ENDPOINT=127.0.0.1:6380 cargo run --release --bin janus-explorer
 ```
 
-At the prompt, use `get <key>`, `ttl <key>`, `info`, and `quit`. UTF-8 values print as text; other values print as lowercase hexadecimal with a `0x` prefix. The tool does not write data, list keys, or authenticate; a protected server's RESP error is shown and the prompt remains available.
+At the prompt, use `get <key>`, `ttl <key>`, `info`, and `quit`. `keys` lists one page using the server's default SCAN count of 10; use `next` to fetch another page or `done` to stop. The opaque cursor stays in the client. Each page is rendered before another request, and a disconnected `keys` or `next` request reports an error without restarting from cursor zero. Page keys have one-based indexes, so `get #N` and `ttl #N` inspect a key on the latest page; double a leading `#` to read a literal key like `#12` (`get ##12`). UTF-8 values print as text; other key/value bytes print as lowercase hexadecimal with a `0x` prefix. Browsing does not write data or load the full keyspace.
 
 ## Explorer CLI
 
@@ -213,7 +213,7 @@ cargo run --release --bin janus-explorer -- --endpoint 127.0.0.1:6380
 JANUS_ENDPOINT=127.0.0.1:6380 cargo run --release --bin janus-explorer
 ```
 
-At the prompt, use `get <key>`, `ttl <key>`, `info`, and `quit`. UTF-8 values print as text; other values print as lowercase hexadecimal with a `0x` prefix. The tool does not write data, list keys, or authenticate; a protected server's RESP error is shown and the prompt remains available.
+At the prompt, use `get <key>`, `ttl <key>`, `info`, and `quit`. `keys` lists one page using the server's default SCAN count of 10; use `next` to fetch another page or `done` to stop. The opaque cursor stays in the client. Each page is rendered before another request, and a disconnected `keys` or `next` request reports an error without restarting from cursor zero. Page keys have one-based indexes, so `get #N` and `ttl #N` inspect a key on the latest page; double a leading `#` to read a literal key like `#12` (`get ##12`). UTF-8 values print as text; other key/value bytes print as lowercase hexadecimal with a `0x` prefix. Browsing does not write data or load the full keyspace.
 
 ## Explorer CLI
 
@@ -227,7 +227,7 @@ cargo run --release --bin janus-explorer -- --endpoint 127.0.0.1:6380
 JANUS_ENDPOINT=127.0.0.1:6380 cargo run --release --bin janus-explorer
 ```
 
-At the prompt, use `get <key>`, `ttl <key>`, `info`, and `quit`. UTF-8 values print as text; other values print as lowercase hexadecimal with a `0x` prefix. The tool does not write data, list keys, or authenticate; a protected server's RESP error is shown and the prompt remains available.
+At the prompt, use `get <key>`, `ttl <key>`, `info`, and `quit`. `keys` lists one page using the server's default SCAN count of 10; use `next` to fetch another page or `done` to stop. The opaque cursor stays in the client. Each page is rendered before another request, and a disconnected `keys` or `next` request reports an error without restarting from cursor zero. Page keys have one-based indexes, so `get #N` and `ttl #N` inspect a key on the latest page; double a leading `#` to read a literal key like `#12` (`get ##12`). UTF-8 values print as text; other key/value bytes print as lowercase hexadecimal with a `0x` prefix. Browsing does not write data or load the full keyspace.
 
 ## Explorer CLI
 
@@ -241,7 +241,7 @@ cargo run --release --bin janus-explorer -- --endpoint 127.0.0.1:6380
 JANUS_ENDPOINT=127.0.0.1:6380 cargo run --release --bin janus-explorer
 ```
 
-At the prompt, use `get <key>`, `ttl <key>`, `info`, and `quit`. UTF-8 values print as text; other values print as lowercase hexadecimal with a `0x` prefix. The tool does not write data, list keys, or authenticate; a protected server's RESP error is shown and the prompt remains available.
+At the prompt, use `get <key>`, `ttl <key>`, `info`, and `quit`. `keys` lists one page using the server's default SCAN count of 10; use `next` to fetch another page or `done` to stop. The opaque cursor stays in the client. Each page is rendered before another request, and a disconnected `keys` or `next` request reports an error without restarting from cursor zero. Page keys have one-based indexes, so `get #N` and `ttl #N` inspect a key on the latest page; double a leading `#` to read a literal key like `#12` (`get ##12`). UTF-8 values print as text; other key/value bytes print as lowercase hexadecimal with a `0x` prefix. Browsing does not write data or load the full keyspace.
 
 Quick check with any RESP client (optional), for example:
 

@@ -245,24 +245,32 @@ At the prompt, use `get <key>`, `ttl <key>`, `info`, and `quit`. `keys` lists on
 
 ## Synchronous Rust client
 
-The `janus-client-sync` crate is a blocking RESP2 client for `SET`, `GET`, `DELETE`, `TTL`, and `INFO`. Add it to an application with `janus-client-sync = { path = "crates/janus-client-sync" }`.
+The `janus-client-sync` crate is a blocking RESP2 client for `SET`, `GET`, `DELETE`, `TTL`, `INFO`, `AUTH`, and transactions. Add it to an application with `janus-client-sync = { path = "crates/janus-client-sync" }`.
 
 ```rust
 use janus_client_sync::{Client, Error};
 
 fn inspect() -> Result<(), Error> {
     let mut client = Client::connect("127.0.0.1:6380")?;
+    client.auth(b"secret")?;
     client.set(b"binary\0key", b"value\0\xff")?;
     let value = client.get(b"binary\0key")?;
     let ttl_seconds = client.ttl(b"binary\0key")?;
     let info = client.info()?;
+    client.multi()?;
+    client.queue_set(b"binary\0key", b"next value")?;
+    client.queue_get(b"binary\0key")?;
+    let results = client.exec()?;
+    client.multi()?;
+    client.queue_set(b"temporary", b"discard this")?;
+    client.discard()?;
     let deleted = client.delete(b"binary\0key")?;
-    let _ = (value, ttl_seconds, info, deleted);
+    let _ = (value, ttl_seconds, info, results, deleted);
     Ok(())
 }
 ```
 
-Keys and values use byte slices. `set` returns `()`, `get` returns `Option<Vec<u8>>` (`None` for a missing key), `delete` returns whether the key existed, `ttl` returns seconds (`-1` for no expiry, `-2` for a missing key), and `info` returns `Vec<u8>`. `Error::Server`, `Error::Connection`, and `Error::Decode` distinguish server replies, socket failures, and malformed RESP. Calls block without a library-level timeout. RESP lines are limited to 64 KiB and bulk responses to 64 MiB.
+This example assumes the endpoint requires the password `secret`. `auth` does not retain or log the password. Keys and values use byte slices. `set` returns `()`, `get` returns `Option<Vec<u8>>` (`None` for a missing key), `delete` returns whether the key existed, `ttl` returns seconds (`-1` for no expiry, `-2` for a missing key), and `info` returns `Vec<u8>`. After `multi`, use `queue_set`, `queue_get`, `queue_delete`, `queue_ttl`, or `queue_info`; `exec` returns ordered `Vec<RespValue>` results, and `discard` cancels the queued commands. Normal command methods reject calls while a transaction is active. `Error::Server`, `Error::Connection`, `Error::Decode`, and `Error::State` distinguish server replies, socket failures, malformed RESP, and invalid client state. Calls block without a library-level timeout. RESP lines are limited to 64 KiB, bulk responses to 64 MiB, arrays to 65,536 items, and array nesting to four levels.
 
 Quick check with any RESP client (optional), for example:
 

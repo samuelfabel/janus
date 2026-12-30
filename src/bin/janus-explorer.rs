@@ -10,6 +10,8 @@ const DEFAULT_ENDPOINT: &str = "127.0.0.1:6380";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESP_LINE: usize = 64 * 1024;
+const MAX_RESP_ARRAY_ITEMS: usize = 1_002;
+const MAX_RESP_NESTING: usize = 4;
 
 fn main() -> ExitCode {
     match run() {
@@ -128,6 +130,7 @@ enum Reply {
     Error(Vec<u8>),
     Integer(i64),
     Bulk(Option<Vec<u8>>),
+    Array(Vec<Reply>),
 }
 
 fn encode_request(arguments: &[&[u8]]) -> Vec<u8> {
@@ -141,6 +144,10 @@ fn encode_request(arguments: &[&[u8]]) -> Vec<u8> {
 }
 
 fn read_reply(reader: &mut impl BufRead) -> Result<Reply, String> {
+    read_reply_at_depth(reader, 0)
+}
+
+fn read_reply_at_depth(reader: &mut impl BufRead, depth: usize) -> Result<Reply, String> {
     let line = read_crlf_line(reader)?;
     let Some((&marker, payload)) = line.split_first() else {
         return Err("invalid empty RESP response".into());
@@ -177,8 +184,32 @@ fn read_reply(reader: &mut impl BufRead) -> Result<Reply, String> {
             }
             Ok(Reply::Bulk(Some(bytes)))
         }
+        b'*' => {
+            if depth >= MAX_RESP_NESTING {
+                return Err("RESP array nesting exceeds the supported depth".into());
+            }
+            let length = parse_resp_integer(payload)?;
+            if length < 0 {
+                return Err(format!("invalid RESP array length {length}"));
+            }
+            let length = usize::try_from(length)
+                .map_err(|_| "RESP array length does not fit this platform".to_string())?;
+            if length > MAX_RESP_ARRAY_ITEMS {
+                return Err(format!(
+                    "RESP array length {length} exceeds the supported limit of {MAX_RESP_ARRAY_ITEMS}"
+                ));
+            }
+            let mut items = Vec::new();
+            items
+                .try_reserve_exact(length)
+                .map_err(|error| format!("cannot allocate RESP array: {error}"))?;
+            for _ in 0..length {
+                items.push(read_reply_at_depth(reader, depth + 1)?);
+            }
+            Ok(Reply::Array(items))
+        }
         other => Err(format!(
-            "incompatible RESP response type '{}'; expected simple, error, integer, or bulk",
+            "incompatible RESP response type '{}'; expected simple, error, integer, bulk, or array",
             char::from(other)
         )),
     }
@@ -224,10 +255,25 @@ fn read_crlf_line(reader: &mut impl BufRead) -> Result<Vec<u8>, String> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum InputCommand {
-    Get(Vec<u8>),
-    Ttl(Vec<u8>),
+    Get(KeyTarget),
+    Ttl(KeyTarget),
+    Keys,
+    Next,
+    Done,
     Info,
     Quit,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum KeyTarget {
+    Literal(Vec<u8>),
+    PageIndex(usize),
+}
+
+#[derive(Default)]
+struct ScanState {
+    next_cursor: Option<Vec<u8>>,
+    page_keys: Vec<Vec<u8>>,
 }
 
 fn parse_input(line: &str) -> Result<Option<InputCommand>, String> {
@@ -245,7 +291,24 @@ fn parse_input(line: &str) -> Result<Option<InputCommand>, String> {
         if key.is_empty() {
             Err(format!("{command} requires a key"))
         } else {
-            Ok(key.as_bytes().to_vec())
+            let hash_count = key.bytes().take_while(|byte| *byte == b'#').count();
+            let suffix = &key[hash_count..];
+            if hash_count > 0
+                && suffix.bytes().all(|byte| byte.is_ascii_digit())
+                && !suffix.is_empty()
+                && suffix.parse::<usize>().is_ok_and(|index| index > 0)
+            {
+                let index = suffix.parse::<usize>().expect("index was parsed above");
+                if hash_count == 1 {
+                    Ok(KeyTarget::PageIndex(index))
+                } else {
+                    let mut literal = vec![b'#'; hash_count - 1];
+                    literal.extend_from_slice(suffix.as_bytes());
+                    Ok(KeyTarget::Literal(literal))
+                }
+            } else {
+                Ok(KeyTarget::Literal(key.as_bytes().to_vec()))
+            }
         }
     };
 
@@ -254,6 +317,27 @@ fn parse_input(line: &str) -> Result<Option<InputCommand>, String> {
     }
     if command.eq_ignore_ascii_case("ttl") {
         return key().map(InputCommand::Ttl).map(Some);
+    }
+    if command.eq_ignore_ascii_case("keys") {
+        return if arguments.trim().is_empty() {
+            Ok(Some(InputCommand::Keys))
+        } else {
+            Err("keys does not accept arguments".into())
+        };
+    }
+    if command.eq_ignore_ascii_case("next") {
+        return if arguments.trim().is_empty() {
+            Ok(Some(InputCommand::Next))
+        } else {
+            Err("next does not accept arguments".into())
+        };
+    }
+    if command.eq_ignore_ascii_case("done") {
+        return if arguments.trim().is_empty() {
+            Ok(Some(InputCommand::Done))
+        } else {
+            Err("done does not accept arguments".into())
+        };
     }
     if command.eq_ignore_ascii_case("info") {
         return if arguments.trim().is_empty() {
@@ -288,19 +372,113 @@ fn display_bytes(bytes: &[u8]) -> String {
     display
 }
 
-fn execute(connection: &mut RespConnection, command: InputCommand) -> Result<String, String> {
+fn resolve_key(target: KeyTarget, scan: &ScanState) -> Result<Vec<u8>, String> {
+    match target {
+        KeyTarget::Literal(key) => Ok(key),
+        KeyTarget::PageIndex(index) => scan
+            .page_keys
+            .get(index - 1)
+            .cloned()
+            .ok_or_else(|| format!("page index #{index} is not in the latest keys page")),
+    }
+}
+
+fn scan_page(
+    connection: &mut RespConnection,
+    cursor: &[u8],
+    scan: &mut ScanState,
+) -> Result<String, String> {
+    let reply = connection
+        .request(&[b"SCAN", cursor])
+        .map_err(|error| format!("SCAN request failed: {error}"))?;
+    let (next_cursor, keys) = match reply {
+        Reply::Error(error) => return Ok(display_bytes(&error)),
+        Reply::Array(mut outer) if outer.len() == 2 => {
+            let keys = match outer.pop().expect("array length checked") {
+                Reply::Array(keys) => keys,
+                _ => return Err("invalid SCAN response: keys must be an array".into()),
+            };
+            let cursor = match outer.pop().expect("array length checked") {
+                Reply::Bulk(Some(cursor)) if !cursor.is_empty() => cursor,
+                _ => {
+                    return Err(
+                        "invalid SCAN response: cursor must be a non-empty bulk value".into(),
+                    )
+                }
+            };
+            let keys = keys
+                .into_iter()
+                .map(|key| match key {
+                    Reply::Bulk(Some(key)) => Ok(key),
+                    _ => Err("invalid SCAN response: each key must be a bulk value".to_string()),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            (cursor, keys)
+        }
+        _ => return Err("invalid SCAN response: expected [cursor, keys]".into()),
+    };
+
+    let has_more = next_cursor != b"0";
+    scan.next_cursor = has_more.then_some(next_cursor);
+    scan.page_keys = keys;
+
+    let mut output = String::from("Keys page:\n");
+    if scan.page_keys.is_empty() {
+        output.push_str("(no keys in this page)\n");
+    } else {
+        for (index, key) in scan.page_keys.iter().enumerate() {
+            output.push_str(&format!("#{}  {}\n", index + 1, display_bytes(key)));
+        }
+    }
+    if has_more {
+        output.push_str("Use `next` for another page or `done` to stop.\n");
+    } else {
+        output.push_str("End of key iteration.\n");
+    }
+    Ok(output)
+}
+
+fn execute(
+    connection: &mut RespConnection,
+    command: InputCommand,
+    scan: &mut ScanState,
+) -> Result<String, String> {
     match command {
-        InputCommand::Get(key) => match connection.request(&[b"GET", key.as_slice()])? {
-            Reply::Bulk(Some(value)) => Ok(display_bytes(&value)),
-            Reply::Bulk(None) => Ok("(nil)".into()),
-            Reply::Error(error) => Ok(display_bytes(&error)),
-            _ => Err("incompatible RESP response for GET".into()),
+        InputCommand::Get(target) => {
+            let key = match resolve_key(target, scan) {
+                Ok(key) => key,
+                Err(error) => return Ok(format!("ERR {error}")),
+            };
+            match connection.request(&[b"GET", key.as_slice()])? {
+                Reply::Bulk(Some(value)) => Ok(display_bytes(&value)),
+                Reply::Bulk(None) => Ok("(nil)".into()),
+                Reply::Error(error) => Ok(display_bytes(&error)),
+                _ => Err("incompatible RESP response for GET".into()),
+            }
+        }
+        InputCommand::Ttl(target) => {
+            let key = match resolve_key(target, scan) {
+                Ok(key) => key,
+                Err(error) => return Ok(format!("ERR {error}")),
+            };
+            match connection.request(&[b"TTL", key.as_slice()])? {
+                Reply::Integer(value) => Ok(value.to_string()),
+                Reply::Error(error) => Ok(display_bytes(&error)),
+                _ => Err("incompatible RESP response for TTL".into()),
+            }
+        }
+        InputCommand::Keys => scan_page(connection, b"0", scan),
+        InputCommand::Next => match scan.next_cursor.clone() {
+            Some(cursor) => scan_page(connection, &cursor, scan),
+            None => Ok("ERR no key scan is active; use `keys` to start one".into()),
         },
-        InputCommand::Ttl(key) => match connection.request(&[b"TTL", key.as_slice()])? {
-            Reply::Integer(value) => Ok(value.to_string()),
-            Reply::Error(error) => Ok(display_bytes(&error)),
-            _ => Err("incompatible RESP response for TTL".into()),
-        },
+        InputCommand::Done => {
+            if scan.next_cursor.take().is_some() {
+                Ok("Key iteration stopped.\n".into())
+            } else {
+                Ok("No key iteration is active.\n".into())
+            }
+        }
         InputCommand::Info => match connection.request(&[b"INFO"])? {
             Reply::Bulk(Some(value)) => Ok(display_bytes(&value)),
             Reply::Error(error) => Ok(display_bytes(&error)),
@@ -315,6 +493,7 @@ fn run_prompt<R: BufRead, W: Write>(
     mut input: R,
     mut output: W,
 ) -> Result<(), String> {
+    let mut scan = ScanState::default();
     loop {
         write!(output, "janus-explorer> ")
             .map_err(|error| format!("prompt write failed: {error}"))?;
@@ -339,7 +518,7 @@ fn run_prompt<R: BufRead, W: Write>(
                 break;
             }
             Ok(Some(command)) => {
-                let result = execute(connection, command)?;
+                let result = execute(connection, command, &mut scan)?;
                 write!(output, "{result}")
                     .map_err(|error| format!("output write failed: {error}"))?;
                 if !result.ends_with('\n') {
@@ -388,12 +567,25 @@ mod tests {
     fn parses_supported_local_commands_and_preserves_key_spaces() {
         assert_eq!(
             parse_input("get alpha beta\n").unwrap(),
-            Some(InputCommand::Get(b"alpha beta".to_vec()))
+            Some(InputCommand::Get(KeyTarget::Literal(
+                b"alpha beta".to_vec()
+            )))
         );
         assert_eq!(
             parse_input("ttl key\n").unwrap(),
-            Some(InputCommand::Ttl(b"key".to_vec()))
+            Some(InputCommand::Ttl(KeyTarget::Literal(b"key".to_vec())))
         );
+        assert_eq!(
+            parse_input("get #2\n").unwrap(),
+            Some(InputCommand::Get(KeyTarget::PageIndex(2)))
+        );
+        assert_eq!(
+            parse_input("ttl ##2\n").unwrap(),
+            Some(InputCommand::Ttl(KeyTarget::Literal(b"#2".to_vec())))
+        );
+        assert_eq!(parse_input("keys\n").unwrap(), Some(InputCommand::Keys));
+        assert_eq!(parse_input("next\n").unwrap(), Some(InputCommand::Next));
+        assert_eq!(parse_input("done\n").unwrap(), Some(InputCommand::Done));
         assert_eq!(parse_input("INFO\n").unwrap(), Some(InputCommand::Info));
         assert_eq!(parse_input("quit\n").unwrap(), Some(InputCommand::Quit));
         assert_eq!(parse_input("  \n").unwrap(), None);
@@ -405,6 +597,9 @@ mod tests {
         assert!(parse_input("ttl\n").is_err());
         assert!(parse_input("info extra\n").is_err());
         assert!(parse_input("quit extra\n").is_err());
+        assert!(parse_input("keys extra\n").is_err());
+        assert!(parse_input("next extra\n").is_err());
+        assert!(parse_input("done extra\n").is_err());
         assert!(parse_input("set key value\n").is_err());
     }
 
@@ -450,14 +645,31 @@ mod tests {
             read_reply(&mut Cursor::new(b"-NOAUTH required\r\n")).unwrap(),
             Reply::Error(b"NOAUTH required".to_vec())
         );
+        assert_eq!(
+            read_reply(&mut Cursor::new(
+                b"*2\r\n$1\r\n0\r\n*2\r\n$1\r\na\r\n$2\r\n\x00\xff\r\n"
+            ))
+            .unwrap(),
+            Reply::Array(vec![
+                Reply::Bulk(Some(b"0".to_vec())),
+                Reply::Array(vec![
+                    Reply::Bulk(Some(b"a".to_vec())),
+                    Reply::Bulk(Some(vec![0x00, 0xff])),
+                ]),
+            ])
+        );
     }
 
     #[test]
     fn rejects_incompatible_or_truncated_resp_replies_without_panicking() {
-        assert!(read_reply(&mut Cursor::new(b"*0\r\n"))
-            .unwrap_err()
-            .contains("incompatible RESP"));
+        assert_eq!(
+            read_reply(&mut Cursor::new(b"*0\r\n")).unwrap(),
+            Reply::Array(vec![])
+        );
         assert!(read_reply(&mut Cursor::new(b"$4\r\nabc")).is_err());
         assert!(read_reply(&mut Cursor::new(b":not-an-integer\r\n")).is_err());
+        assert!(read_reply(&mut Cursor::new(b"*1003\r\n"))
+            .unwrap_err()
+            .contains("supported limit"));
     }
 }

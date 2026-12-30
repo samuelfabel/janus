@@ -243,6 +243,27 @@ JANUS_ENDPOINT=127.0.0.1:6380 cargo run --release --bin janus-explorer
 
 At the prompt, use `get <key>`, `ttl <key>`, `info`, and `quit`. `keys` lists one page using the server's default SCAN count of 10; use `next` to fetch another page or `done` to stop. The opaque cursor stays in the client. Each page is rendered before another request, and a disconnected `keys` or `next` request reports an error without restarting from cursor zero. Page keys have one-based indexes, so `get #N` and `ttl #N` inspect a key on the latest page; double a leading `#` to read a literal key like `#12` (`get ##12`). UTF-8 values print as text; other key/value bytes print as lowercase hexadecimal with a `0x` prefix. Browsing does not write data or load the full keyspace.
 
+## Synchronous Rust client
+
+The `janus-client-sync` crate is a blocking RESP2 client for `SET`, `GET`, `DELETE`, `TTL`, and `INFO`. Add it to an application with `janus-client-sync = { path = "crates/janus-client-sync" }`.
+
+```rust
+use janus_client_sync::{Client, Error};
+
+fn inspect() -> Result<(), Error> {
+    let mut client = Client::connect("127.0.0.1:6380")?;
+    client.set(b"binary\0key", b"value\0\xff")?;
+    let value = client.get(b"binary\0key")?;
+    let ttl_seconds = client.ttl(b"binary\0key")?;
+    let info = client.info()?;
+    let deleted = client.delete(b"binary\0key")?;
+    let _ = (value, ttl_seconds, info, deleted);
+    Ok(())
+}
+```
+
+Keys and values use byte slices. `set` returns `()`, `get` returns `Option<Vec<u8>>` (`None` for a missing key), `delete` returns whether the key existed, `ttl` returns seconds (`-1` for no expiry, `-2` for a missing key), and `info` returns `Vec<u8>`. `Error::Server`, `Error::Connection`, and `Error::Decode` distinguish server replies, socket failures, and malformed RESP. Calls block without a library-level timeout. RESP lines are limited to 64 KiB and bulk responses to 64 MiB.
+
 Quick check with any RESP client (optional), for example:
 
 ```bash

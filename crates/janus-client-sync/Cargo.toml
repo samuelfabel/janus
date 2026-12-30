@@ -1,0 +1,13 @@
+[package]
+name = "janus-client-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Synchronous RESP2 client for Janus"
+
+[dev-dependencies]
+janus-kernel = { workspace = true }
+janus-storage = { workspace = true }
+janus-transport = { workspace = true }
+tokio = { workspace = true }

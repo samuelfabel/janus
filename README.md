@@ -272,6 +272,22 @@ fn inspect() -> Result<(), Error> {
 
 This example assumes the endpoint requires the password `secret`. `auth` does not retain or log the password. Keys and values use byte slices. `set` returns `()`, `get` returns `Option<Vec<u8>>` (`None` for a missing key), `delete` returns whether the key existed, `ttl` returns seconds (`-1` for no expiry, `-2` for a missing key), and `info` returns `Vec<u8>`. After `multi`, use `queue_set`, `queue_get`, `queue_delete`, `queue_ttl`, or `queue_info`; `exec` returns ordered `Vec<RespValue>` results, and `discard` cancels the queued commands. Normal command methods reject calls while a transaction is active. `Error::Server`, `Error::Connection`, `Error::Decode`, and `Error::State` distinguish server replies, socket failures, malformed RESP, and invalid client state. Calls block without a library-level timeout. RESP lines are limited to 64 KiB, bulk responses to 64 MiB, arrays to 65,536 items, and array nesting to four levels.
 
+## Python RESP client
+
+The standard-library-only `janus-client` package lives in `clients/python`. Install it from a local checkout with `python -m pip install ./clients/python`.
+
+```python
+from janus_client import Client
+
+with Client("127.0.0.1", 6380) as client:
+    client.set(b"binary\0key", b"value\0\xff")
+    value = client.get(b"binary\0key")
+    seconds = client.ttl(b"binary\0key")
+    deleted = client.delete(b"binary\0key")
+```
+
+`get` returns `None` for a missing key, `delete` returns whether a key existed, and TTL uses `-1` for no expiry and `-2` for a missing key. `RespError`, `ProtocolError`, and `SocketError` distinguish server replies, malformed RESP, and socket failures. The synchronous client has no async, pool, or cluster behavior; response lines are limited to 64 KiB and bulk replies to 64 MiB.
+
 Quick check with any RESP client (optional), for example:
 
 ```bash

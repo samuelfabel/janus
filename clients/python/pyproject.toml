@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "janus-client"
+version = "0.1.0"
+description = "Synchronous RESP2 client for Janus"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+dependencies = []
+
+[tool.setuptools]
+packages = ["janus_client"]
